@@ -378,7 +378,7 @@ body.nk-dark .knnew{opacity:.12}
       nkDarkOn = e.data.nkDark; nkDarkApply();
       return;
     }
-    if(e.data.knTab){ show(e.data.knTab); return; }
+    if(e.data.knTab){ knModalOpen(false); show(e.data.knTab); return; }   // ☁の画面が開いたままだと、出したタブが隠れる（v55）
     if(e.data.nkOpenSync){ knModalOpen(true); return; }      // 日記帳のバナーから
     if(e.data.nkSyncStatus){ knOnStatus(e.data.nkSyncStatus); return; }
     if(e.data.nkDiaryInfo){ knEnc = !!e.data.nkDiaryInfo.enc; knPaintEnc(); return; }
@@ -538,10 +538,10 @@ body.nk-dark .knnew{opacity:.12}
     var fr=document.querySelectorAll('.appframe');
     for(var i=0;i<fr.length;i++){ try{ fr[i].contentWindow.postMessage(msg, location.origin); }catch(e){} }
   }
-  function nkSndState(err, ended){
+  function nkSndState(err, ended, errId){
     var on=!nkSnd.paused;
     nkPost({nkSoundState:{id:(on?nkSndId:null), playing:on,
-                          volOk:nkVolSupported(), err:err||'', ended:!!ended,
+                          volOk:nkVolSupported(), err:err||'', errId:errId||'', ended:!!ended,
                           // v:2 … 重ねた音・タイマーをここで持つ版。音タブはこれを見て新しい操作を使う
                           v:2, kind:(on?nkSndKind:null), parts:(on&&nkSndKind==='mix'?nkMixParts:null), vol:nkBaseVol}});
   }
@@ -639,18 +639,45 @@ body.nk-dark .knnew{opacity:.12}
     nkAuDb.catch(function(){ nkAuDb=null; });   // 次回もう一度試せるように
     return nkAuDb;
   }
+  /* 鳴らして、結果を知らせる。鳴り出すのを待つあいだに別のものが頼まれた・止められたときは、古い方の失敗を
+     知らせない（v55）。以前は、切り替えただけで「もう一度タップしてください」と出て、鳴っている方の名前まで
+     消していた（ロック画面に何も出ず、音タブのカードも点かない） */
+  function nkSndGo(name){
+    var seq=nkSeq;
+    nkSnd.play().then(function(){ if(seq!==nkSeq) return; nkMedia(name); nkSndState(); })
+                .catch(function(e){
+                  if(seq!==nkSeq || !nkSndId) return;   // !nkSndId … もう nkTrackFail で知らせた
+                  if(nkSndKind==='track' && e && e.name==='NotSupportedError'){ nkTrackFail(); return; }
+                  nkSndId=null; nkSndState('tap');
+                });
+  }
+  /* 音源を再生できなかった（壊れている・音声ではない）。押し直しても鳴らないので「もう一度タップ」とは言わず、
+     どの音源かを添えて知らせる。自動送りの途中なら、音タブが次の音源へ進める（v55） */
+  function nkTrackFail(){
+    var id=nkSndId;
+    try{ nkSnd.pause(); }catch(e){}
+    nkSndId=null; nkMediaRefresh();
+    nkSndState('track', false, id);
+  }
+  var nkPos=null;   // 途中で止めた音源の位置 {id, t}。次に同じ音源を鳴らすとき、続きから始める（v55）
+  function nkKeepPos(){
+    if(nkSndId && nkSndKind==='track' && nkSnd.currentTime>0 && !nkSnd.ended) nkPos={id:nkSndId, t:nkSnd.currentTime};
+  }
   var nkTrackUrl=null;   // いま鳴らしている音源の blob: URL
   function nkFreeTrackUrl(){ if(nkTrackUrl){ try{ URL.revokeObjectURL(nkTrackUrl); }catch(e){} nkTrackUrl=null; } }
-  function nkPlaySrc(src, id, name, vol, isBlob, loop){
+  function nkPlaySrc(src, id, name, vol, isBlob, loop, at){
     nkFreeTrackUrl(); nkFreeMixUrl();
     if(isBlob) nkTrackUrl=src;
     // 曲は繰り返さない（就寝音だけ loop）。ただし音源が1曲しか無いときは、その曲をくり返す
     // （<audio>のくり返しに任せる。終わるたびに音タブへ知らせて鳴らし直すと、画面を消しているあいだに途切れる）
     nkSnd.loop=!!loop;
     nkSnd.src=src; nkSndId=id; nkSndName=name||''; nkSndKind='track'; nkMixParts=null; nkMixSig='';
+    if(at>0){
+      var seq=nkSeq;
+      nkSnd.addEventListener('loadedmetadata', function(){ if(seq===nkSeq) try{ nkSnd.currentTime=at; }catch(e){} }, {once:true});
+    }
     nkSetVol(vol);
-    nkSnd.play().then(function(){ nkMedia(name); nkSndState(); })
-                .catch(function(){ nkSndId=null; nkSndState('tap'); });
+    nkSndGo(name);
   }
 
   /* ── 重ねた音・端末で作る音 ──────────────────────────
@@ -831,7 +858,7 @@ body.nk-dark .knnew{opacity:.12}
     if(nkSndKind==='mix' && nkMixSig===sig && nkSnd.src){
       // 同じ中身がもう入っている。作り直さず、音量だけ合わせる
       nkSndId=id; nkSndName=name; nkSetVol(vol);
-      if(nkSnd.paused) nkSnd.play().then(function(){ nkMedia(name); nkSndState(); }).catch(function(){ nkSndId=null; nkSndState('tap'); });
+      if(nkSnd.paused) nkSndGo(name);
       else { nkMedia(name); nkSndState(); }
       return;
     }
@@ -933,6 +960,8 @@ body.nk-dark .knnew{opacity:.12}
   }
   function nkSlFinish(){
     nkSlPh='idle'; nkSl.end=0; nkSl.set=0; nkSl.ext=false; nkSlT0=0; nkSlLen=0;
+    // 集中タイマーも、合図を鳴らさずに止める（v55）。以前はこちらだけ動き続け、眠ったあともチャイムが鳴っていた
+    if(nkFo.on){ nkFo.on=false; nkFo.end=0; nkAcClose(); nkFoSave(); nkFoPost(); }
     nkSndStop();
     nkFadeK=1; nkFadeQ=1; nkApplyVol();   // 次に鳴らすときは、元の音量で
     nkSlSave(); nkTickRun();
@@ -1051,13 +1080,16 @@ body.nk-dark .knnew{opacity:.12}
     if(!c||!c.cmd) return;
     try{
       if(c.cmd==='state'){ nkSndState(); nkSlPost(); nkFoPost(); return; }
-      if(c.cmd==='stop'){ nkSndStop(); return; }
+      if(c.cmd==='stop'){ if(c.keep) nkKeepPos(); nkSndStop(); return; }
       if(c.cmd==='playTrack'){
         // 同じ音源をもう一度押されたら止める。force（次・前・くり返し）は止めずに頭から鳴らし直す
-        if(nkSndId===c.id && !nkSnd.paused && !c.force){ nkSndStop(); return; }
-        var seq=++nkSeq;
+        if(nkSndId===c.id && !nkSnd.paused && !c.force){ nkKeepPos(); nkSndStop(); return; }
+        // 一時停止していた・途中で止めたファイルは、続きから（v55）。1時間の音源でも、いつも頭からになっていた
+        if(nkSnd.paused) nkKeepPos();
+        var seq=++nkSeq, at=(!c.force && c.kind!=='stream' && nkPos && nkPos.id===c.id)?nkPos.t:0;
+        nkPos=null;
         if(c.kind==='stream'){
-          if(!/^https?:\/\//i.test(c.url||'')){ nkSndState('track'); return; }
+          if(!/^https?:\/\//i.test(c.url||'')){ nkSndState('track', false, c.id); return; }
           nkPlaySrc(c.url, c.id, c.name, c.vol, false, false);
           return;
         }
@@ -1069,9 +1101,9 @@ body.nk-dark .knnew{opacity:.12}
           });
         }).then(function(rec){
           if(seq!==nkSeq) return;   // 読み出すあいだに、別のものが頼まれた・止められた
-          if(!rec||!rec.blob){ nkSndState('missing'); return; }
-          nkPlaySrc(URL.createObjectURL(rec.blob), c.id, c.name, c.vol, true, !!c.loop);
-        }).catch(function(){ if(seq===nkSeq) nkSndState('track'); });
+          if(!rec||!rec.blob){ nkSndState('missing', false, c.id); return; }
+          nkPlaySrc(URL.createObjectURL(rec.blob), c.id, c.name, c.vol, true, !!c.loop, at);
+        }).catch(function(){ if(seq===nkSeq) nkSndState('track', false, c.id); });
         return;
       }
       if(c.cmd==='trackLoop'){ if(nkSndKind==='track'){ try{ nkSnd.loop=!!c.loop; }catch(e){} } return; }
@@ -1085,8 +1117,7 @@ body.nk-dark .knnew{opacity:.12}
         nkSeq++;
         if(nkSndId!==c.id || !nkSnd.src){ nkFreeTrackUrl(); nkFreeMixUrl(); nkSnd.loop=true; nkSnd.src=c.file; nkSndId=c.id; nkSndName=c.name||''; nkSndKind='sc'; nkMixParts=null; nkMixSig=''; }
         nkSetVol(c.vol);
-        nkSnd.play().then(function(){ nkMedia(c.name); nkSndState(); })
-                    .catch(function(){ nkSndId=null; nkSndState('tap'); });
+        nkSndGo(c.name);
         return;
       }
       // ここから v2 で足した命令（くつろぎが使う state / play / vol / stop の振る舞いは変えていない）
@@ -1106,7 +1137,7 @@ body.nk-dark .knnew{opacity:.12}
   nkSnd.addEventListener('pause', function(){ if(nkSwapping) return; nkSndState(); nkMsPlayback(); });
   // 曲が終わったら音タブへ知らせる（次の曲へ進めてもらう）
   nkSnd.addEventListener('ended', function(){ nkSndState('', true); });
-  nkSnd.addEventListener('error', function(){ if(nkSndId) nkSndState('track'); });
+  nkSnd.addEventListener('error', function(){ if(!nkSndId) return; if(nkSndKind==='track') nkTrackFail(); else nkSndState('track'); });
   nkSnd.addEventListener('timeupdate', function(){ if(nkTickT && Date.now()-nkTickAt>=nkTickMs) nkTick(); });
   document.addEventListener('visibilitychange', function(){ if(nkTickT && document.visibilityState!=='hidden') nkTick(); });
   document.addEventListener('resume', function(){ if(nkTickT) nkTick(); });   // 凍結からの復帰
@@ -1345,7 +1376,17 @@ body.nk-dark .knnew{opacity:.12}
       }catch(e){}
       var anshitsuStr = (typeof obj.anshitsu==='string') ? knCleanAnshitsu(obj.anshitsu) : null;
       var kdataStr = (obj.kininari && typeof obj.kininari.data==='string') ? obj.kininari.data : null;
-      if(typeof obj.diary==='string') localStorage.setItem('diaryEntries', obj.diary);
+      if(typeof obj.diary==='string'){
+        localStorage.setItem('diaryEntries', obj.diary);
+        /* 日記帳は「まだ送っていない」印があるときだけ Drive へ送る。印を付けずに入れていたので、
+           Drive に無い日記を戻しても、同期をONに戻しただけでは送られず「同期済み」と出ていた（v55）。
+           diary:gd:base は日記帳の「Driveとそろった版」の控え。前の中身のものなので捨て、
+           「いままでの版は、手元で直したものではない」とだけ書く（Drive のほうが新しい日記はそちらを使う） */
+        try{
+          localStorage.setItem('diary:gd:base', JSON.stringify({ '*': Date.now() }));
+          localStorage.setItem('diary:gd:pending', String(Date.now()));
+        }catch(e){}
+      }
       if(obj.diaryLastBackup) localStorage.setItem('diaryLastBackup', obj.diaryLastBackup);
       if(anshitsuStr!==null) localStorage.setItem('image-streaming:v1', anshitsuStr);
       // 同期済みの印は外して入れる（knUnsync の説明。Driveに無い項目を「他端末で削除」と誤解させない）
@@ -1531,7 +1572,7 @@ body.nk-dark .knnew{opacity:.12}
   document.getElementById('knSyncAuto').addEventListener('click', function(){ knSetAuto(!knAuto()); });
   // 日記帳から移設した操作。実体は日記帳側に残し、ここは入口だけ持つ。
   document.getElementById('knMd').addEventListener('click', function(){
-    knToDiary('markdown');
+    knToDiary('markdown');   // ロック中なら、日記帳が自分のタブを出して（knTab）パスフレーズを聞く
     knMsg('日記帳からMarkdownを書き出します…');
   });
   document.getElementById('knShare').addEventListener('click', function(){

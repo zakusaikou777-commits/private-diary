@@ -3025,7 +3025,13 @@ function paintSync(st,auto){
    （とくに最後の「消去動作の復帰」）は必ず通す */
 try{
 if(window.NKSync){
-  sync=NKSync.create({app:"autogenic",getLocal:syncGetLocal,setLocal:syncSetLocal,merge:syncMerge});
+  sync=NKSync.create({app:"autogenic",getLocal:syncGetLocal,setLocal:syncSetLocal,merge:syncMerge,
+    // 練習中・始めるボタン・終えたあとの記録では、つなぎ直しのログイン画面を出さない（v55。目を閉じて触っている
+    // ところに出て、練習が止まっていた）。それ以外の所を押したときに出す
+    canAsk:function(e){
+      var t=e.target;
+      return !R&&!(t&&t.closest&&t.closest("#startBtn,#quickBtn,#tryBtn,#voiceTest,#resume,#gate,#recCard"));
+    }});
   sync.onChange(paintSync);
   var br=NKSync.bridge({app:"autogenic",label:"🌿 くつろぎ",hideSel:["#syncWrap"],
     syncNow:function(){return sync.syncNow();},getStatus:function(){return sync.status();}});

@@ -313,7 +313,7 @@ html.night .dimnote{display:block}
 <audio id="scAudio" loop preload="none"></audio>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 <script src="sync.js"></script>
-<script src="https://www.youtube.com/iframe_api" async></script>
+<script id="ytApi" src="https://www.youtube.com/iframe_api" async onerror="this.setAttribute('data-ng','1')"></script>
 <script>
 (function(){
 "use strict";
@@ -691,7 +691,23 @@ function resolveTitle(it){
 }
 
 /* ── プレーヤー ───────────────────────────────────── */
+/* YouTube の部品を読み直す（v55）。電波の無いところで開くと読めないまま二度と頼まず、つながったあとも
+   「準備しています」のままだった。読めなかったと分かっているか、頼んでから10秒たっても来ないときだけ頼み直す */
+var ytApiEl=$("ytApi"), ytApiAt=Date.now();
+function ytApiRetry(){
+  if(yt||(window.YT&&window.YT.Player)) return;
+  if(!(ytApiEl&&ytApiEl.hasAttribute("data-ng"))&&Date.now()-ytApiAt<10000) return;
+  try{ if(window.YT) window.YT.loading=0; }catch(e){}   // 途中まで読めていると、部品の側が「もう頼んだ」と思って読みに行かない
+  ytApiAt=Date.now();
+  ytApiEl=document.createElement("script");
+  ytApiEl.onerror=function(){ this.setAttribute("data-ng","1"); };
+  ytApiEl.async=true; ytApiEl.src="https://www.youtube.com/iframe_api";
+  document.head.appendChild(ytApiEl);
+}
+window.addEventListener("online",ytApiRetry);
+document.addEventListener("visibilitychange",function(){ if(document.visibilityState==="visible"&&navigator.onLine!==false) ytApiRetry(); });
 window.onYouTubeIframeAPIReady=function(){
+  if(yt) return;
   try{
     yt=new YT.Player("player",{
       host:"https://www.youtube-nocookie.com",
@@ -739,7 +755,7 @@ window.onYouTubeIframeAPIReady=function(){
 /* 鳴らし始められたら true。準備前なら要求を覚えて false を返す（黙って捨てない）。*/
 function cue(it,play){
   if(!it) return false;
-  if(!ytReady||!yt){ pendingPlay={id:it.id,play:!!play}; return false; }
+  if(!ytReady||!yt){ pendingPlay={id:it.id,play:!!play}; ytApiRetry(); return false; }
   $("pnote").textContent="";
   try{
     if(it.kind==="playlist"){
@@ -755,6 +771,19 @@ function cue(it,play){
 function grabTitle(){
   var it=byId(curId); if(!it||!yt||!yt.getVideoData) return;
   try{var d=yt.getVideoData(); if(d&&d.title)setTitleIfBlank(it,d.title);}catch(e){}
+}
+/* 鳴っている YouTube を止める（v55）。選んでいる曲を消した・別の画面で開く曲（埋め込み不可）に移った・音源を
+   鳴らしはじめたとき。以前は前の曲が鳴り続け、⏸ を押しても別の曲が始まるだけで、アプリから止められなかった。
+   準備待ちの再生と、エラーのあとで次へ進む予定も取り消す。forget: その曲にはもう戻らない（続きを残さない） */
+function ytHush(forget){
+  if(advT){clearTimeout(advT);advT=null;}
+  pendingPlay=null;
+  if(!ytReady||!yt) return;
+  try{
+    var st=yt.getPlayerState();
+    if(forget) yt.stopVideo();
+    else if(st!==0&&st!==2&&st!==5) yt.pauseVideo();
+  }catch(e){}
 }
 /* 回数と履歴は「実際に鳴りはじめたとき」だけ数える。
    捨てられた要求まで数えると、聞いていない曲が「よく聞く」に並んでしまう。 */
@@ -773,7 +802,7 @@ function playItem(id){
     S.vol=S.tvol[id]; save();
     if(fadeTick||ytFadeTick){ $("vol").value=S.vol; $("volN").textContent=S.vol; } else applyVol();
   }
-  if(it.noEmbed){ countPlay(it); window.open(watchUrl(it),"_blank","noopener"); updateNow(); render(); return; }
+  if(it.noEmbed){ ytHush(true); countPlay(it); window.open(watchUrl(it),"_blank","noopener"); updateNow(); render(); return; }
   if(cue(it,true)) countPlay(it);
   else if(!ytReady||!yt) $("pnote").textContent="プレーヤーを準備しています。用意ができ次第、この曲を再生します。";
   updateNow(); render();
@@ -1141,7 +1170,7 @@ $("list").addEventListener("click",function(e){
     if(d2&&confirm("「"+(d2.title||d2.vid)+"」を一覧から削除しますか？")){
       S.items=S.items.filter(function(x){return x.id!==id;});
       S.delItems.push({id:id,at:Date.now()});   // 削除を他端末にも伝える
-      if(curId===id)curId=null; if(editId===id)editId=null;
+      if(curId===id){curId=null;ytHush(true);} if(editId===id)editId=null;
       save();touch(true);render();renderGFilters();updateNow();
     }
     return;
@@ -1178,8 +1207,10 @@ $("bAdd").addEventListener("click",function(){
   var it=addItem($("addUrl").value,$("addName").value,addCats);
   if(it){$("addUrl").value="";$("addName").value="";}
 });
-$("addUrl").addEventListener("keydown",function(e){if(e.key==="Enter")$("bAdd").click();});
-$("addName").addEventListener("keydown",function(e){if(e.key==="Enter")$("bAdd").click();});
+/* 決めるためのEnterか（v55）。日本語の変換を確定するEnterでは登録しない。Safari は確定のEnterで isComposing が偽になるため 229 も見る */
+function isEnter(e){ return e.key==="Enter"&&!e.isComposing&&e.keyCode!==229; }
+$("addUrl").addEventListener("keydown",function(e){if(isEnter(e))$("bAdd").click();});
+$("addName").addEventListener("keydown",function(e){if(isEnter(e))$("bAdd").click();});
 
 /* ── 内蔵音 ───────────────────────────────────────── */
 /* 音の出口。シェルの中にいるときは、実際の<audio>は index.html が持つ。
@@ -1193,6 +1224,11 @@ var SND=(function(){
   // 単体で開いたときの blob: URL。作りっぱなしにするとファイルが
   // まるごとメモリに固定され続けるので、切り替えるたびに解放する。
   var localUrl=null;
+  var pos=null;   // 途中で止めた音源の位置 {id, t}
+  function keepPos(){
+    var id=scA.getAttribute("data-id"), c=scA.currentTime||0;
+    if(scA.getAttribute("data-kind")==="track"&&scA.getAttribute("src")&&c>0&&!scA.ended) pos={id:id,t:c};
+  }
   function freeLocalUrl(){ if(localUrl){ try{ URL.revokeObjectURL(localUrl); }catch(e){} localUrl=null; } }
   /* やりとりの相手はシェル（同じオリジンの親）だけ。"*" で送ると、よそのページに埋め込まれたときに
      その親へ再生の様子が漏れる。受け取りも、よそからの偽の知らせで曲が送られたりしないように確かめる。 */
@@ -1220,14 +1256,14 @@ var SND=(function(){
       // （でないと、ロック画面の「次」が一覧の先頭から始まってしまう）
       if(st.playing&&st.kind==="track"&&typeof auById==="function"&&auById(st.id)&&auId_cur!==st.id){ auId_cur=st.id; sndKind="au"; }
       if(s.err==="tap") toast("もう一度タップしてください。",4000);
-      if(s.err==="track") toast("この音源を再生できませんでした。ファイルが壊れているか、URLが音声ではないかもしれません。",7000);
-      if(s.err==="missing") toast("音源の実体が見つかりませんでした。登録し直してください。",6000);
+      var ng=(s.err==="track"||s.err==="missing");
       if(s.err==="mix") toast("この音を用意できませんでした。もう一度押してください。",5000);
       if(st.v!==v0 && typeof paintCaps==="function") paintCaps();   // 入口が新しい版だと分かった
       renderSc();
       if(typeof renderAu==="function") renderAu();
       // 曲が終わったら次へ（ラジオは終わらないのでここには来ない）
       if(s.ended && typeof auNext==="function") auNext();
+      if(ng) auFailed(s.errId,s.err);
     });
     post({cmd:"state"});
   }
@@ -1264,7 +1300,12 @@ var SND=(function(){
     },
     /** 重ねた音・端末で作る音（入口が v2 のときだけ）。parts は [{id, vol(0〜1)}]、vol は全体の音量 */
     mix:function(parts,vol,name){ post({cmd:"mix",parts:parts,vol:vol,name:name}); },
-    stop:function(){ if(emb){ post({cmd:"stop"}); return; } try{ scA.pause(); scA.loop=true; }catch(e){} freeLocalUrl(); },
+    /** keep … 音源を途中で止めた。次に同じ音源を鳴らすとき、続きから始められるように位置を覚える（v55） */
+    stop:function(keep){
+      if(emb){ post({cmd:"stop",keep:!!keep}); return; }
+      if(keep) keepPos();
+      try{ scA.pause(); scA.loop=true; }catch(e){} freeLocalUrl();
+    },
     /** 音源（手持ちのファイル／ストリーム）を鳴らす。
      *  シェルの中では最上位に頼む。最上位で鳴らさないと、タブを切り替えたり
      *  画面を消したときに止まってしまう。
@@ -1272,19 +1313,24 @@ var SND=(function(){
     playTrack:function(t,vol,opt){
       opt=opt||{};
       if(emb){ post({cmd:"playTrack",id:t.id,kind:t.kind,url:t.url||"",name:t.name,vol:vol,force:!!opt.force,loop:!!opt.loop}); return; }
+      if(scA.paused) keepPos();   // ロック画面から一時停止した音源の続き
+      var at=(!opt.force&&t.kind==="file"&&pos&&pos.id===t.id)?pos.t:0; pos=null;
       var go=function(src,revoke){
         try{ scA.loop=!!opt.loop; }catch(e){}
         scA.src=src; scA.setAttribute("data-id",t.id); scA.setAttribute("data-kind","track");
+        if(at) scA.addEventListener("loadedmetadata",function(){ if(scA.src===src) try{ scA.currentTime=at; }catch(e){} },{once:true});
         if(localVolSupported()){ try{ scA.volume=Math.max(0,Math.min(1,vol)); }catch(e){} }
-        scA.play().then(function(){ mediaMeta(t.name); }).catch(function(){
-          toast("再生できませんでした。もう一度タップしてください。",4000);
-          if(revoke) try{ URL.revokeObjectURL(src); }catch(e){}
+        scA.play().then(function(){ mediaMeta(t.name); }).catch(function(e){
+          if(e&&e.name==="AbortError") return;   // 読み込み中に、別のものへ切り替えた・止めた
+          if(revoke) try{ URL.revokeObjectURL(src); }catch(e2){}
+          if(e&&e.name==="NotSupportedError") auFailed(t.id,"track");
+          else toast("再生できませんでした。もう一度タップしてください。",4000);
           renderAu();
         });
       };
       if(t.kind==="stream"){ freeLocalUrl(); go(t.url,false); return; }
       auGet(t.id).then(function(rec){
-        if(!rec||!rec.blob){ toast("音源の実体が見つかりませんでした。登録し直してください。",6000); return; }
+        if(!rec||!rec.blob){ auFailed(t.id,"missing"); return; }
         freeLocalUrl();
         localUrl = URL.createObjectURL(rec.blob);
         go(localUrl,true);
@@ -1478,6 +1524,8 @@ $("bPlay").addEventListener("click",function(){
     toast("プレーヤーを準備しています。用意ができ次第、再生します。",4000);
     return;
   }
+  // 埋め込み不可の曲は、ここでは鳴らせない。playVideo だと、プレーヤーに残っている前の曲が鳴り出す（v55）
+  var cu=byId(curId); if(cu&&cu.noEmbed) return playItem(curId);
   try{var st=yt.getPlayerState(); if(st===1)yt.pauseVideo(); else yt.playVideo();}catch(e){}
 });
 $("bNext").addEventListener("click",function(){next(false);});
@@ -1522,13 +1570,17 @@ function auAddFiles(files){
   if(!list.length){ toast("音声ファイルではありません。",4000); return; }
   auDb().then(function(){
     var added=0, failed=0, chain=Promise.resolve();
+    var lastId="";   // このまとまりで、最後に入れたもの
     list.forEach(function(f){
       chain=chain.then(function(){
         var id=auId();
         return auPut({id:id, blob:f, type:f.type||"audio/mpeg", name:f.name||"音源", size:f.size|0})
           .then(function(){
-            S.tracks.unshift({id:id, kind:"file", name:(f.name||"音源").replace(/\.[^.]+$/,""), url:"",
-                              type:f.type||"", size:f.size|0, addedAt:Date.now(), updatedAt:Date.now()});
+            // 1つずつ先頭に積むと、アルバムをまとめて入れたとき最後の曲から逆に並び、逆順に流れていた。
+            // まとまりごと先頭に、選んだ順で入れる（v55。もとからある分の並びは変えない）
+            S.tracks.splice(lastId?idxOf(S.tracks,lastId)+1:0, 0,
+                            {id:id, kind:"file", name:(f.name||"音源").replace(/\.[^.]+$/,""), url:"",
+                             type:f.type||"", size:f.size|0, addedAt:Date.now(), updatedAt:Date.now()});
             if(!save()){
               // 一覧を保存できないのに実体だけ残すと、画面から消せない
               // 数MBのゴミになる。登録ごと取り消す。
@@ -1536,7 +1588,7 @@ function auAddFiles(files){
               auDel(id).catch(function(){});
               failed++; return;
             }
-            added++;
+            added++; lastId=id;
           })
           .catch(function(e){ console.warn("[bgm] 音源を保存できません",e); failed++; });
       });
@@ -1586,7 +1638,8 @@ function auPlay(id){
   var t=auById(id); if(!t) return;
   // 「いま鳴っているのがこの音源か」で止める。SND.playing() だけを見ると、
   // 就寝音が鳴っているときにも真になり、押しても就寝音が止まるだけになる。
-  if(auId_cur===id && sndKind==="au" && SND.playing()){ SND.stop(); auId_cur=null; sndKind=null; renderAu(); return; }
+  if(auId_cur===id && sndKind==="au" && SND.playing()){ SND.stop(true); auId_cur=null; sndKind=null; renderAu(); return; }
+  ytHush(); auAuto=false; auBad={};
   auKeep(id); auVolFor(id);
   auId_cur=id;
   scId=null;          // 音源に切り替えたので就寝音の選択は外す
@@ -1594,9 +1647,13 @@ function auPlay(id){
   SND.playTrack(t, S.auVol/100, {loop:auLoopWanted(t)});
   renderAu(); renderSc();
 }
-/* 次・前・自動送りで鳴らす。同じ曲でも止めずに頭から（force） */
-function auStart(id){
+/* 次・前・自動送りで鳴らす。同じ曲でも止めずに頭から（force）。
+   auto: 曲が終わって自動で進んだ。このときは YouTube には触らない（あとから YouTube を鳴らしていることがある） */
+var auAuto=false, auBad={};   // いまの曲は自動送りで始めたか・続けて鳴らせなかった音源（一巡したら止める）
+function auStart(id,auto){
   var t=auById(id); if(!t) return;
+  auAuto=!!auto;
+  if(!auto){ ytHush(); auBad={}; }
   auKeep(id); auVolFor(id);
   auId_cur=id; scId=null; sndKind="au";
   SND.playTrack(t, S.auVol/100, {force:true, loop:auLoopWanted(t)});
@@ -1604,7 +1661,7 @@ function auStart(id){
 }
 /** 次へ。manual でないとき（曲が終わった）は手持ちのファイルだけを回る（ラジオは終わらない）。
  *  手で押した「次」・ロック画面の「次」は、ラジオも含めて一覧の順に。シャッフルは音源だけの設定。 */
-function auNext(manual){
+function auNext(manual,skip){
   var list=manual?S.tracks.slice():auFiles();
   if(!auId_cur || sndKind!=="au"){
     // 何も鳴っていないときの「次」は、先頭から（シャッフルなら、どれか）
@@ -1616,7 +1673,12 @@ function auNext(manual){
     // ストリームは終わらない前提。終端が来ても勝手に別の曲へ飛ばさない。
     if(cur0 && cur0.kind!=="file"){ auId_cur=null; sndKind=null; renderAu(); return; }
     if(!cur0) return;
-    if(list.length<2){ auStart(cur0.id); return; }   // 1曲だけなら、その曲をくり返す（ふだんは<audio>がくり返すので、ここには来ない）
+    if(!skip) auBad={};   // 終わりまで鳴った。鳴らせる音源があるので、数え直す
+    list=list.filter(function(t){ return t.id===auId_cur||!auBad[t.id]; });
+    if(list.length<2){
+      if(auBad[cur0.id]){ auId_cur=null; sndKind=null; toast("続けて再生できる音源が見つからなかったため、ここで止めます。",8000); renderAu(); return; }
+      auStart(cur0.id,true); return;
+    }   // 1曲だけなら、その曲をくり返す（ふだんは<audio>がくり返すので、ここには来ない）
   }
   if(!list.length) return;
   var nx, fi=idxOf(list,auId_cur);
@@ -1624,7 +1686,19 @@ function auNext(manual){
     var others=list.filter(function(t){ return t.id!==auId_cur; });
     nx=others[Math.floor(Math.random()*others.length)];
   } else nx=list[(fi+1)%list.length];
-  if(nx) auStart(nx.id);
+  if(nx) auStart(nx.id,!manual);
+}
+/* 音源を鳴らせなかった（v55）。自動送りの途中なら次の音源へ進む。以前はそこで無音のまま止まり、「もう一度タップ
+   してください」と出ていた。一覧から選んだもの・「次」で移ったものは、案内を出すだけにする（YouTube と同じ） */
+function auFailed(id,why){
+  var t=auById(id);
+  if(auAuto&&t&&id===auId_cur&&sndKind==="au"){
+    auBad[id]=1;
+    toast("「"+t.name+"」を再生できなかったため、次の音源へ進みます。",6000);
+    auNext(false,true); return;
+  }
+  if(why==="missing") toast("音源の実体が見つかりませんでした。登録し直してください。",6000);
+  else toast("この音源を再生できませんでした。ファイルが壊れているか、URLが音声ではないかもしれません。",7000);
 }
 /** 前へ。シャッフルのときは、さっき鳴らした曲へ戻る（控えが無ければ一覧の順に）。 */
 function auPrev(){
@@ -1673,7 +1747,7 @@ $("auCancel").addEventListener("click",function(){ $("auForm").hidden=true; $("a
 $("auSave").addEventListener("click",function(){
   if(auAddStream($("auUrl").value,$("auName").value)){ $("auForm").hidden=true; $("auUrl").value=""; $("auName").value=""; }
 });
-$("auUrl").addEventListener("keypress",function(e){ if(e.key==="Enter"){ e.preventDefault(); $("auSave").click(); } });
+$("auUrl").addEventListener("keypress",function(e){ if(isEnter(e)){ e.preventDefault(); $("auSave").click(); } });
 $("auVol").addEventListener("input",function(){
   S.auVol=+this.value; $("auVolN").textContent=S.auVol;
   // 鳴らしている曲の音量として覚える（この端末だけ。登録には載せない）
@@ -2006,7 +2080,7 @@ function onMediaAct(m){
   // 「次」は埋め込みできない曲（別の画面で開くもの）を飛ばす。ロック画面からは開けないため
   if(a==="next") next(true);
   else if(a==="prev") prev();
-  else if(a==="play"){ if(curId&&ytReady&&yt){ try{yt.playVideo();}catch(e){} } }
+  else if(a==="play"){ var cu=byId(curId); if(cu&&!cu.noEmbed&&ytReady&&yt){ try{yt.playVideo();}catch(e){} } }
   else if(a==="pause"){ if(ytReady&&yt){ try{yt.pauseVideo();}catch(e){} } }
 }
 
@@ -2091,7 +2165,7 @@ function syncSetLocal(d){
   // 他端末で登録したラジオが、モードを切り替えるまで出てこなかった
   if(typeof renderAu==="function") setTimeout(renderAu,0);
   normalize(); save();
-  if(curId&&!byId(curId))curId=null;
+  if(curId&&!byId(curId)){curId=null;ytHush(true);}   // ほかの端末で消された
   if(editId&&!byId(editId))editId=null;
   if(S.gfilter&&S.gfilter!=="__none"&&!genreByName(S.gfilter))S.gfilter="";
   addCats=addCats.filter(function(c){return !!genreByName(c);});

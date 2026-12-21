@@ -456,8 +456,13 @@ function calErrMsg(e){
   if(/403/.test(m))return "カレンダーの権限が不足しています。Cloud側でCalendar APIとスコープの設定が必要です。";
   return "カレンダーに登録できませんでした。";
 }
+/* 登録している最中のタスク（id→始めた時刻。v55）。返事が来る前にもう一度押されると、まだ予定のidを知らないので
+   2つ目を作り、片方は紐付けの無い予定として残っていた。返事が来ないまま押せなくならないよう、2分たったら忘れる */
+var calBusy=Object.create(null);
 function calPush(t){
   if(!t.date){toast("期限がないタスクはカレンダーに登録できません。",4000);return;}
+  if(calBusy[t.id]&&Date.now()-calBusy[t.id]<120000){toast("いまカレンダーに登録しています。少しお待ちください。",3000);return;}
+  calBusy[t.id]=Date.now();
   toast("カレンダーに登録しています…",2500);
   calRun(function(tk){
     var send=function(method,url,body){
@@ -492,7 +497,7 @@ function calPush(t){
     var cur=byId(t.id)||t;
     if(ev&&ev.id){cur.gcalEventId=ev.id;cur.updatedAt=Date.now();save();}
     toast("Googleカレンダーに登録しました。",3500);
-  }).catch(function(e){ toast(calErrMsg(e),6000); });
+  }).catch(function(e){ toast(calErrMsg(e),6000); }).then(function(){ delete calBusy[t.id]; });
 }
 
 /* ══════ Google Tasks 連携（双方向）══════
@@ -531,12 +536,16 @@ function gtListId(tk){
    404（と、再認証しても駄目だった401）のときは覚えたIDを捨てて一度だけやり直す。
    403 は、ほかのアプリ（Drive同期など）が取った「Googleタスクの権限を含まない」トークンを
    共有の置き場から拾ったときにも来る。設定の不足と決めつけず、タスクの権限ごと取り直して
-   一度だけやり直す（それでも403なら、本当にCloud側の設定が足りない）。 */
-function gtRun(fn){
-  return getToken(false,GT_SCOPE).catch(function(){return getToken(true,GT_SCOPE);}).then(function(tk){
+   一度だけやり直す（それでも403なら、本当にCloud側の設定が足りない）。
+   auto（変更のあとの自動送信・送り直し）のときは、ログイン画面を頼まない（v55）。押した直後でないと
+   ブラウザに止められるだけなので、切れていたら 401 で返し、次に押してもらうのを待つ。 */
+function gtRun(fn,auto){
+  var tk0=auto?tokCached(GT_SCOPE):null;
+  return (auto?(tk0?Promise.resolve(tk0):Promise.reject(new Error("401")))
+              :getToken(false,GT_SCOPE).catch(function(){return getToken(true,GT_SCOPE);})).then(function(tk){
     return gtListId(tk).then(function(l){ return fn(tk,l); }).catch(function(e){
       var m=String(e&&e.message||e);
-      if(!/40[134]/.test(m))throw e;
+      if(!/40[134]/.test(m)||(auto&&!/404/.test(m)))throw e;
       if(/403/.test(m))tokDrop(tk);
       else store.del(GT_LIST_KEY);
       // 404はリストIDだけが古い（トークンはそのまま使える）。401・403はトークンごと
@@ -577,14 +586,29 @@ function gtDelList(){
   return a.filter(function(x){return x&&x.gid&&(x.at||0)>cut;});
 }
 function gtDelSave(a){ try{store.set(GT_DEL_KEY,JSON.stringify(a.slice(-500)));}catch(e){} }
-function gdelMerge(a,b){
-  return (window.NKSync&&NKSync.mergeTombs) ? NKSync.mergeTombs(a,b) : [].concat(a||[],b||[]);
+/* 削除の記録を混ぜる。利用者が消した記録 {id, at} は共通のもの（NKSync.mergeTombs）で。
+   半年たった完了の片付け（pruneDone）の記録は {id, at, v} で、v は片付けた写しの版（DEL は updatedAt、
+   GDEL は gtaskUpdated）。それより新しい版が出てきたら、そちらを生かす（v55）。共通のものに通すと v が落ちて
+   「いま消した」ことになってしまうので、分けて混ぜる。at は記録をいつまで持つかだけに使う */
+function tombMerge(a,b){
+  if(!(window.NKSync&&NKSync.mergeTombs))return [].concat(a||[],b||[]);
+  var plain=[], soft=Object.create(null), cut=Date.now()-DONE_KEEP_MS;
+  [].concat(a||[],b||[]).forEach(function(x){
+    if(!x||!x.id)return;
+    if(x.v===undefined){ plain.push(x); return; }
+    var p=soft[x.id];
+    if(!p)soft[x.id]={id:x.id,at:x.at||0,v:x.v};
+    else{ if((x.at||0)>p.at)p.at=x.at; if(x.v>p.v)p.v=x.v; }
+  });
+  var out=NKSync.mergeTombs(plain,[]);
+  for(var id in soft)if(soft[id].at>cut)out.push(soft[id]);
+  return out;
 }
 function gtDelAdd(gid){
   if(!gid)return;
   // 端末間にも伝える（Drive同期に乗る GDEL）。この端末の控えだけだと、消したことを
   // 知らない別の端末の「Googleタスクと同期」が、Googleに残っている同じタスクを取り込み直す
-  GDEL=gdelMerge(GDEL,[{id:gid,at:Date.now()}]);
+  GDEL=tombMerge(GDEL,[{id:gid,at:Date.now()}]);
   var a=gtDelList(),i;
   for(i=0;i<a.length;i++)if(a[i].gid===gid){a[i].at=Date.now();a[i].sent=0;gtDelSave(a);return;}
   a.push({gid:gid,at:Date.now(),sent:0}); gtDelSave(a);
@@ -654,13 +678,23 @@ function gtPullDrive(){
    POSTし、Google側に同じタスクが2つできる。走っている間に頼まれたぶんは、
    終わってからもう一度だけ回す（その間の変更を取りこぼさない） */
 var gtRunning=null, gtAgain=false;
-function gtSync(){
+/* 送り直しは「電波が戻った」などで、開いているどの画面でも同時に始まる。画面どうしでも1本ずつにして、
+   待つあいだにほかの画面が送り終えていたら何もしない（同じタスクがGoogle側に2つできないように。v55） */
+function gtLock(quiet,fn){
+  var D=tokDrive(), f=function(){ return quiet&&!gtPending()?null:fn(); };
+  return D&&D.withLock?D.withLock("nk-gtasks",f):Promise.resolve().then(f);
+}
+/* auto: 自動送信（ログイン画面を出さない）/ quiet: 送り直し（うまくいかなくても帯を出さない。gtNote に残る） */
+function gtSync(auto,quiet){
   if(gtTimer){ clearTimeout(gtTimer); gtTimer=null; }
   if(gtRunning){ gtAgain=true; return gtRunning; }
   gtBusy(true);
-  gtRunning=gtRun(function(tk,listId){
+  // ログイン画面は、順番待ち（gtLock）の前に頼む。待ったあとだと「押した直後」ではなくなり、止められることがある
+  var login=auto?Promise.resolve():getToken(false,GT_SCOPE).catch(function(){return getToken(true,GT_SCOPE);});
+  gtRunning=login.then(function(){ return gtLock(quiet,function(){ return gtRun(function(tk,listId){
    return gtPullDrive().then(function(){ return gtListAll(tk,listId); }).then(function(res){
     var remote=res.items, partial=res.partial;
+    var pend=store.get(GT_PEND_KEY);   // ここから下で送るのは、この印が付いた時点までの変更（v55）
     var byGid={}; remote.forEach(function(g){byGid[g.id]=g;});
     var mine={}; T.forEach(function(t){ if(t.gtaskId)mine[t.gtaskId]=t; });
     var ops=[], added=0, updated=0, sent=0, failed=0, conflicts=0, unlinked=0;
@@ -669,8 +703,10 @@ function gtSync(){
     // Google側にまだ残っていれば、ここで消しておく（その端末がGoogleタスクを使っていなくても揃う）
     GDEL.forEach(function(x){
       if(gone[x.id])return;
-      gone[x.id]=1;
       var g=byGid[x.id];
+      // 片付け（v つき）のあとに、Google側で未完了に戻された・直されたものは消さない。消した扱いにもせず、取り込む（v55）
+      if(g&&x.v!==undefined&&(g.status!=="completed"||(x.v&&String(g.updated||"")>x.v)))return;
+      gone[x.id]=1;
       if(!g||mine[x.id])return;   // こちらにまだ紐付いたタスクがある（消したあとに直された）なら消さない
       ops.push(gtFetch(tk,"/lists/"+encodeURIComponent(listId)+"/tasks/"+encodeURIComponent(x.id),{method:"DELETE"})
         .catch(function(e){ if(!/40[49]|410/.test(String(e&&e.message||e)))failed++; }));
@@ -791,7 +827,12 @@ function gtSync(){
 
     return Promise.all(ops).then(function(){
       // 1件でも送れていないなら最終同期時刻は進めない（次回もう一度試す）
-      if(!failed)store.set(GT_SYNC_KEY,new Date().toISOString());
+      if(!failed){
+        store.set(GT_SYNC_KEY,new Date().toISOString());
+        // 送っているあいだに直した分は印が付け替わっているので、残して次に送る
+        if(pend&&store.get(GT_PEND_KEY)===pend)store.del(GT_PEND_KEY);
+        gtNeedAuth=false; gtAskDeclined=false;
+      }
       normalize(); persistOnly();
       var bits=[];
       if(added)bits.push("取り込み "+added+"件");
@@ -800,12 +841,15 @@ function gtSync(){
       if(conflicts)bits.push("競合 "+conflicts+"件（両方で直したのでGoogle側を採りました）");
       if(unlinked)bits.push("紐付けを外した "+unlinked+"件（Google側で削除。以後は送りません）");
       if(partial)bits.push("一覧が多すぎて途中まで");
+      if(failed&&quiet)return;
       if(failed)toast("Googleタスクへ"+failed+"件を送れませんでした"+(bits.length?"（"+bits.join(" / ")+"）":"")+"。",7000);
-      else toast(bits.length?("Googleタスクと同期しました（"+bits.join(" / ")+"）"):"Googleタスクと同期しました。変更はありません。",5000);
+      else if(bits.length||!quiet)toast(bits.length?("Googleタスクと同期しました（"+bits.join(" / ")+"）"):"Googleタスクと同期しました。変更はありません。",5000);
     });
    });
-  }).catch(function(e){
+  },auto); }); }).catch(function(e){
     var m=String(e&&e.message||e);
+    if(auto&&/401/.test(m)){ gtNeedAuth=true; return; }   // 次に画面を押したときにつなぎ直す（gtNote に出る）
+    if(quiet)return;
     if(/NOCID/.test(m))toast("先に ☁ でGoogleドライブのクライアントIDを設定してください。",6000);
     else if(/401/.test(m))toast("Googleログインが必要です。もう一度お試しください。",5000);
     else if(/403/.test(m))toast("Googleタスクの権限がありません。Cloud ConsoleでTasks APIの有効化と、スコープ（.../auth/tasks）の追加が必要です。",9000);
@@ -816,7 +860,7 @@ function gtSync(){
     T.forEach(function(t){ if(t._gtUnlinked)delete t._gtUnlinked; });
     gtBusy(false);
     gtRunning=null;
-    if(gtAgain){ gtAgain=false; return gtSync(); }
+    if(gtAgain){ gtAgain=false; return gtSync(true); }   // 押した直後ではないので、ログイン画面は頼まない
   });
   return gtRunning;
 }
@@ -868,12 +912,14 @@ function add(){
   T.unshift(t);
   var wantCal=$("nCal").checked;
   $("nt").value="";$("nNote").value="";$("nDate").value="";$("nTime").value="";$("nRep").value="";
+  $("nCal").checked=false;   // 残すと、閉じた欄の中で入ったままになり、次に足したタスクまで予定に入る（v55）
   detailOpen=false;$("cdetail").classList.remove("open");$("bDetail").classList.remove("on");
   renderQuick(); save(); $("nt").focus();
   if(wantCal)calPush(t);
 }
 $("bAdd").addEventListener("click",add);
-$("nt").addEventListener("keydown",function(e){if(e.key==="Enter")add();});
+// 日本語の変換を確定するEnterでは足さない（v55）。Safari は確定のEnterで isComposing が偽になるため 229 も見る
+$("nt").addEventListener("keydown",function(e){if(e.key==="Enter"&&!e.isComposing&&e.keyCode!==229)add();});
 
 /* ══════ 完了 ══════ */
 /* 繰り返しのタスクを完了にしたときの後始末。画面のチェックでも、Googleタスク側で
@@ -892,9 +938,12 @@ function spawnNext(t,now){
     nx={id:nid,title:t.title,note:t.note,date:nd,time:t.time,rep:t.rep,
         repDay:(t.repDay||Number(t.date.split("-")[2])),
         done:false,doneAt:0,gcalEventId:"",createdAt:now,updatedAt:now};
+    // 手で並べた順を次回ぶんにも引き継ぐ（v55）。引き継がないと、毎日のタスクを並べても翌日には崩れていた
+    if(typeof t.ord==="number"){ nx.ord=t.ord; nx.ordAt=t.ordAt||now; }
     // 一度取り消して消した次回ぶんの墓標に、作り直した分が負けないように
     DEL=DEL.filter(function(x){return x.id!==nid;});
-    T.unshift(nx);
+    // 並べたことの無いものは、元のタスクのすぐ前に置く。先頭に積むと、上から終えるたびに翌日の順が逆さになる（v55）
+    var at=T.indexOf(t); T.splice(at<0?0:at,0,nx);
   }
   t.repWas=t.rep; t.rep=""; t.repNextId=nid;
   return nx;
@@ -985,10 +1034,13 @@ var EDIT_FIELDS=["eTitle","eDate","eTime","eRep","eNote"];
    editId はもう次のタスクを指している。それを鵜呑みにすると、DOMに残っている前の
    タスクの値を次のタスクのフォームへ書き戻し、保存で別タスクを潰してしまう。 */
 var editFormId=null;
+/* フォームを描いた時点の、それぞれの欄の値（v55）。これと違う欄だけが「利用者が直した欄」。以前は開いていた欄を
+   全部持ち越して全部保存していたため、開いたままのあいだに届いたほかの端末の日付・メモを、古い値で消していた */
+var editBase={};
 function grabEdit(){
   if(!editFormId)return null;
-  var g={id:editFormId, vals:{},focus:"",s:null,e:null},any=false;
-  EDIT_FIELDS.forEach(function(id){ var el=$(id); if(el){g.vals[id]=el.value;any=true;} });
+  var g={id:editFormId, vals:{},focus:"",s:null,e:null},any=false;   // vals: 直した欄だけ
+  EDIT_FIELDS.forEach(function(id){ var el=$(id); if(el){ any=true; if(el.value!==editBase[id])g.vals[id]=el.value; } });
   if(!any)return null;
   var a=document.activeElement;
   if(a&&a.id&&EDIT_FIELDS.indexOf(a.id)>=0){
@@ -1058,6 +1110,8 @@ function render(){
   }
   $("list").innerHTML=h;
   editFormId=shownEdit;   // いまDOMに出したフォームのタスク（出していなければnull）
+  editBase={};
+  EDIT_FIELDS.forEach(function(id){ var el=$(id); if(el)editBase[id]=el.value; });
   restoreEdit(keep);
   Array.prototype.forEach.call(document.querySelectorAll("#filters .f"),function(b){
     b.classList.toggle("on",b.getAttribute("data-f")===filter);
@@ -1073,15 +1127,20 @@ $("list").addEventListener("click",function(e){
   if((id=b.getAttribute("data-esave"))){
     var t2=byId(id);
     if(t2){
-      var nr=$("eRep").value, nd=$("eDate").value;
+      var ch=(grabEdit()||{vals:{}}).vals;   // 直した欄だけ書く。ほかの欄は、いちばん新しい中身のまま（v55）
+      var nr=("eRep" in ch)?ch.eRep:t2.rep, nd=("eDate" in ch)?ch.eDate:t2.date;
       if(nr&&!nd){toast("繰り返しには期限が必要です。",4500);return;}
-      t2.title=($("eTitle").value||"").trim()||t2.title;
+      if(!Object.keys(ch).length){editId=null;render();return;}   // 何も直していない。更新時刻も進めない
+      if("eTitle" in ch)t2.title=ch.eTitle.trim()||t2.title;
       // 毎月の基準日は、日付欄を実際に変えたとき（か、まだ基準が無いとき）だけ更新する。
       // 保存のたびに書き換えると、31日のタスクが2月に28日へ丸められたあと
       // 「毎月28日」に固定されてしまい、翌月に元の日付へ戻らなくなる。
-      if(nd&&(nd!==t2.date||!t2.repDay))t2.repDay=Number(nd.split("-")[2]);
-      t2.date=nd; t2.time=$("eTime").value; t2.rep=nr;
-      t2.note=$("eNote").value; t2.updatedAt=Date.now();
+      // 毎週などから毎月に変えたときも、いまの期限の日に合わせる（v55。最初の回の日付が残っていて、別の日になった）
+      if(nd&&(nd!==t2.date||!t2.repDay||(nr==="monthly"&&nr!==t2.rep)))t2.repDay=Number(nd.split("-")[2]);
+      t2.date=nd; t2.rep=nr;
+      if("eTime" in ch)t2.time=ch.eTime;
+      if("eNote" in ch)t2.note=ch.eNote;
+      t2.updatedAt=Date.now();
     }
     editId=null; save(); return;
   }
@@ -1290,9 +1349,15 @@ function pickTask(l,r,win){
 }
 function syncMerge(local,remote,lastSync){
   if(!remote)return local;
-  var tombs=NKSync.mergeTombs(local.deleted,remote.deleted);
-  var items=NKSync.mergeById(local.items,remote.items,lastSync,tombs,"id",pickTask);
-  return {items:items, deleted:tombs, gdel:NKSync.mergeTombs(local.gdel,remote.gdel)};
+  var tombs=tombMerge(local.deleted,remote.deleted);
+  // 片付けの記録（v つき）は「その版までを消した」と読む。より新しい編集（未完了に戻したなど）には勝たせない（v55）
+  var items=NKSync.mergeById(local.items,remote.items,lastSync,
+    tombs.map(function(x){ return x.v===undefined?x:{id:x.id,at:x.v}; }),"id",pickTask);
+  // 片付けたつもりのタスクが生きていたら、Googleタスクから消す予約も取り下げる
+  var live=Object.create(null);
+  items.forEach(function(t){ if(t.gtaskId)live[t.gtaskId]=1; });
+  var gdel=tombMerge(local.gdel,remote.gdel).filter(function(x){ return x.v===undefined||!live[x.id]; });
+  return {items:items, deleted:tombs, gdel:gdel};
 }
 function paintSync(st,auto){
   var b=$("bSync"); if(!b)return;
@@ -1307,7 +1372,7 @@ function paintSync(st,auto){
   else m.textContent="タスクをPCとスマホで揃えます。";
 }
 if(window.NKSync){
-  sync=NKSync.create({app:"tasks",getLocal:syncGetLocal,setLocal:syncSetLocal,merge:syncMerge});
+  sync=NKSync.create({app:"tasks",getLocal:syncGetLocal,setLocal:syncSetLocal,merge:syncMerge,askScope:gtAskScope});
   sync.onChange(paintSync);
   var br=NKSync.bridge({app:"tasks",label:"✓ タスク",hideSel:["#syncWrap"],
     syncNow:function(){return sync.syncNow();},getStatus:function(){return sync.status();}});
@@ -1320,18 +1385,36 @@ if(window.NKSync){
 
 /* ── Googleタスク連携の配線 ── */
 var GT_AUTO_KEY="tasks:gtaskAuto", gtTimer=null;
+/* まだGoogleタスクへ送れていない変更がある、という印（v55）。以前はこの画面を開いているあいだの10秒の予約だけで、
+   その前に閉じた・電波が無かった・ログインが切れていた変更は、次に何か直すまで送られず、そのことも出なかった。
+   端末に書いておき、その変更を含む送信がうまくいったときだけ消す。値は変更のたびに変える（gtSync を参照） */
+var GT_PEND_KEY="tasks:gtaskPending", gtPendN=0;
+function gtPending(){ return gtAutoOn()&&!!store.get(GT_PEND_KEY); }
 function gtAutoOn(){ return store.get(GT_AUTO_KEY)==="1"; }
+/* Drive のログイン画面で、Googleタスクの権限もいっしょに頼む（v55。sync.js の askScope）。1回の「押した」で開ける
+   ログイン画面は1つだけなので、別々に頼むと片方が必ず止められ、Googleタスクへだけ送られなくなっていた。
+   断られたら、このページではもう頼まない（Drive の同期はそのまま続く） */
+function gtAskScope(){
+  var e=window.event, t=e&&e.target, btn=!!(t&&t.closest&&t.closest("#bGt"));   // 「Googleタスクと同期」を押したとき
+  return btn||(gtAutoOn()&&!gtAskDeclined)?GT_SCOPE:"";
+}
 function gtPaint(){
   $("gtAuto").checked=gtAutoOn();
-  var last=store.get(GT_SYNC_KEY);
-  $("gtNote").textContent = last
+  var last=store.get(GT_SYNC_KEY), wait="";
+  if(gtPending())wait=(gtTokenOk()?"":"⚠️ ")+"まだGoogleタスクへ送っていない変更があります。"
+    +(gtTokenOk()?"つながりしだい送ります。"
+      :gtAskDeclined?"Googleのログイン（Googleタスクの権限）が要ります。「Googleタスクと同期」を押してください。"
+      :"Googleのログインが切れています。この画面を押すと、つなぎ直して送ります。")+" ";
+  $("gtNote").textContent = wait+(last
     ? "最後の連携: "+new Date(last).toLocaleString()+"（完了・期限・メモが双方向で揃います。時刻と繰り返しはこちらだけの情報です）"
-    : "Googleタスク（スマホのGoogleタスクアプリなど）と双方向でやりとりします。完了チェックも両方向で揃います。";
+    : "Googleタスク（スマホのGoogleタスクアプリなど）と双方向でやりとりします。完了チェックも両方向で揃います。");
 }
 $("bGt").addEventListener("click",function(){ gtSync().then(gtPaint); });
 $("gtAuto").addEventListener("change",function(e){
   store.set(GT_AUTO_KEY, e.target.checked?"1":"0");
   toast(e.target.checked?"タスクを変えると、少し後にGoogleタスクへ送ります。":"自動送信をやめました。",4000);
+  if(e.target.checked){ gtAskDeclined=false; gtRetry(); }
+  gtPaint();
 });
 /* 変更から10秒後にまとめて送る（連打で何度も通信しない）。
    ログインが切れていたら、自動ではログイン画面を頼まない（v53）。押した直後でないとブラウザに止められ、
@@ -1340,23 +1423,44 @@ var gtNeedAuth=false, gtAskDeclined=false;
 function gtTokenOk(){ var D=tokDrive(); return D?!!D.tokenRead(GT_SCOPE):!!tokCached(); }
 function gtTouch(){
   if(!gtAutoOn())return;
+  store.set(GT_PEND_KEY, Date.now()+"."+(++gtPendN));
+  gtPaint();
   if(gtTimer)clearTimeout(gtTimer);
   gtTimer=setTimeout(function(){
     gtTimer=null;
-    if(!gtTokenOk()){ gtNeedAuth=true; return; }
-    gtSync().then(gtPaint);
+    if(!gtTokenOk()){ gtNeedAuth=true; gtPaint(); return; }
+    gtSync(true).then(gtPaint);
   }, 10000);
 }
+/* 送れずに残っている変更を送り直す（v55）。開いたとき・電波が戻ったとき・画面に戻ったとき・ほかのタブで
+   ログインし直されたとき。ログインが切れていれば、次に押されるのを待つだけにする */
+var gtTryAt=0;
+function gtRetry(){
+  if(!gtPending()||gtTimer||gtRunning||navigator.onLine===false)return;
+  if(!gtTokenOk()){ gtNeedAuth=true; gtPaint(); return; }
+  gtTryAt=Date.now();
+  gtSync(true,true).then(gtPaint);
+}
+function gtRetryOnReturn(){ if(Date.now()-gtTryAt>=60000)gtRetry(); }   // 1分に1回まで
+setTimeout(gtRetry,3000);   // 開いたときの Drive の取り込み（0.9秒後）のあと
+window.addEventListener("online",function(){ setTimeout(gtRetry,1500); });
+document.addEventListener("visibilitychange",function(){ if(document.visibilityState==="visible")gtRetryOnReturn(); });
+window.addEventListener("message",function(e){ if(e.origin===location.origin&&e.data&&e.data.nkShown)gtRetryOnReturn(); });
+window.addEventListener("storage",function(e){ if(e.key==="shared:gd:token"&&gtTokenOk()){ gtNeedAuth=false; gtRetry(); } });
 document.addEventListener("click",function(e){
   if(!gtNeedAuth||gtAskDeclined||!e.isTrusted||!gtAutoOn())return;
-  if(gtTokenOk()){ gtNeedAuth=false; gtTouch(); return; }
+  if(gtTokenOk()){ gtNeedAuth=false; gtRetry(); return; }
   var t=e.target;
+  if(t&&t.closest&&t.closest("#bGt"))return;   // このボタンは自分でつなぐ
   if(t&&t.closest&&t.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])"))return;
   gtNeedAuth=false;
-  // ★押した直後のここで（await を挟まずに）ログイン画面を頼む
-  getToken(true,GT_SCOPE).then(function(){ return gtSync().then(gtPaint); }, function(er){
-    if(/キャンセル|ポップアップ|タイムアウト/.test(String(er&&er.message||er)))gtAskDeclined=true;
+  // ★押した直後のここで（await を挟まずに）ログイン画面を頼む。同じ「押した」で Drive の同期（sync.js）が先に
+  //  頼んでいれば、その画面に相乗りする（gtAskScope）
+  getToken(true,GT_SCOPE).then(function(){ return gtSync(true).then(gtPaint); }, function(er){
+    // 閉じられた・Googleタスクの権限だけ断られた（403）ときは、押すたびに聞かない
+    if(/キャンセル|ポップアップ|タイムアウト|403/.test(String(er&&er.message||er)))gtAskDeclined=true;
     else gtNeedAuth=true;
+    gtPaint();
   });
 },true);
 gtPaint();
@@ -1508,7 +1612,11 @@ document.addEventListener("visibilitychange",function(){ if(document.visibilityS
 /* 完了から半年たったタスクは片付ける（v53）。片付けないと、繰り返しのタスクで年に何百件もたまり、
    端末の保存容量（日記帳・気になり帳と共有の約5MB）と同期の量を食い、Googleタスクも一覧の上限（2000件）に
    届いて「Google側で消したタスク」を見分けられなくなる。消すときと同じく削除の記録を残し（ほかの端末で
-   戻らない）、Googleタスクに送っていたものはあちらからも消す（残すと次の連携で取り込み直してしまう） */
+   戻らない）、Googleタスクに送っていたものはあちらからも消す（残すと次の連携で取り込み直してしまう）。
+   ★記録には「片付けた写しの版」（v）を付ける（v55）。長く開いていなかった端末では、ここにあるのは古い写しで、
+   ほかの端末ではもう未完了に戻してあるかもしれない。以前は「いま消した」と記録していたので、その新しい編集に
+   勝ってしまい、全部の端末とGoogleタスクから消えていた。v より新しい編集があれば、混ぜたときに戻ってくる
+   （tombMerge・syncMerge）。Googleタスクの側も、そのときから変わっていなければ消す（gtSync） */
 var DONE_KEEP_MS=180*86400000;
 function pruneDone(){
   var cut=Date.now()-DONE_KEEP_MS, gone=[];
@@ -1518,7 +1626,10 @@ function pruneDone(){
   });
   if(!gone.length)return 0;
   var now=Date.now();
-  gone.forEach(function(t){ DEL.push({id:t.id,at:now}); if(t.gtaskId)gtDelAdd(t.gtaskId); });
+  gone.forEach(function(t){
+    DEL.push({id:t.id,at:now,v:t.updatedAt||t.createdAt||0});
+    if(t.gtaskId)GDEL.push({id:t.gtaskId,at:now,v:t.gtaskUpdated||""});
+  });
   persistOnly();
   return gone.length;
 }

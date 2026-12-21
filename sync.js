@@ -206,7 +206,15 @@
     var need = opt.scope || STD_SCOPE;
     var c = tokenRead(need);
     if (c) return Promise.resolve(c);
-    if (tokenWait && scopeCovers(tokenWait.scope, need)) return tokenWait.p;
+    // 同じログイン画面を待っているところなら、それに相乗りする。許可された権限が足りなければ失敗にする
+    // （いっしょに頼んだだけの権限（opt.also）は、断られても頼んだ側の待ちは成功するため。v55）
+    if (tokenWait && scopeCovers(tokenWait.scope, need)) {
+      return tokenWait.p.then(function () {
+        var t = tokenRead(need);
+        if (!t) throw new Error("403 必要な権限が許可されませんでした");
+        return t;
+      });
+    }
     var cid = clientId();
     if (!cid) return Promise.reject(new Error("NOCID"));
     if (!gisReady()) {
@@ -218,7 +226,9 @@
         return getToken(opt);
       });
     }
-    var want = scopeUnion(STD_SCOPE, need);
+    // opt.also … ついでに頼む権限（v55）。無くてもよいもの。1回の「押した」で開けるログイン画面は1つだけなので、
+    // タスクのように Drive と Googleタスクの両方が要るときは、1つの画面でまとめて頼む
+    var want = scopeUnion(scopeUnion(STD_SCOPE, need), opt.also);
     var p = new Promise(function (res, rej) {
       var to = setTimeout(function () { rej(new Error("認証がタイムアウトしました")); }, 90000);
       try {
@@ -738,7 +748,9 @@
       setStatus("syncing");
       // 認証（ログイン画面を待つことがある）は排他の外で済ませ、ほかのアプリを待たせない。
       // ★getToken はこの関数の中で同期的に呼ぶ（ボタンのクリックからポップアップを出せるように）
-      var p = getToken({ scope: SYNC_SCOPE, interactive: !!interactive })
+      var also = "";
+      if (interactive && cfg.askScope) { try { also = cfg.askScope() || ""; } catch (e) {} }   // ログイン画面を出すときに、いっしょに頼む権限（v55）
+      var p = getToken({ scope: SYNC_SCOPE, interactive: !!interactive, also: also })
         .then(function (tok) { return withFileLock(function () { return syncLocked(tok); }); })
         .then(function () { busy = false; inflight = null; setStatus("ok"); rerun(); })
         .catch(function (e) { busy = false; inflight = null; setStatus("error", errMsg(e)); rerun(); throw e; });
@@ -767,12 +779,20 @@
       if (!needAuth || askDeclined || busy || !e.isTrusted) return;
       if (!autoOn() || !clientId()) return;
       if (tokenRead(SYNC_SCOPE)) { needAuth = false; schedule(true); return; }
+      // いまは出してほしくない、とアプリが言うとき（v55。くつろぎ・暗室の練習中や「はじめる」。目を閉じて
+      // 触っているところにログイン画面が出て、練習が止まっていた）。needAuth は残るので、あとで押したときに出す
+      if (cfg.canAsk) { try { if (!cfg.canAsk(e)) return; } catch (er) {} }
       var t = e.target;
       if (t && t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
       run(true).catch(function (er) {
         if (/キャンセル|ポップアップ|タイムアウト/.test(String((er && er.message) || er))) askDeclined = true;
       });
     }, true);
+    // ほかのタブ（ほかのアプリ）でログインし直されたら、そのログインで続ける（v55）。1回つなぎ直せば全部のアプリに
+    // 効き、アプリごとに押してもらわなくてよい
+    window.addEventListener("storage", function (e) {
+      if (e.key === TOKEN_KEY && needAuth && !busy && tokenRead(SYNC_SCOPE)) { needAuth = false; schedule(true); }
+    });
     // 画面に戻ってきた・入口でこのアプリのタブに戻ったときは、ほかの端末の分を取り込む（1分に1回まで。v53）。
     // 以前は開いたときと自分で変えたときだけで、開きっぱなしのタブは古いまま（その上で並べ替えると
     // ほかの端末の変更を上書きしていた）。中身が同じなら書き込みはしない（syncLocked）

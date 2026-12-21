@@ -757,6 +757,32 @@ function normalizeFolder(f, i) {
   if (typeof o.color !== "string") o.color = NB_COLORS[(i || 0) % NB_COLORS.length];
   return o;
 }
+/** 画面に出すフォルダ（v55）。片方の端末で親を消したころに別の端末でその中へ作る・動かすと、親のいないフォルダや、
+ *  親子が輪になったフォルダができる。どちらも一番上からたどり着けず、中のメモごと見えなくなっていたので、一番上に
+ *  あるものとして出す（輪は、いちばん古いものを一番上にする＝どの端末でも同じ形）。
+ *  見せ方だけで、保存した内容は変えない（同期のたびに書き換わらないように。動かす・消すなどの操作で初めて直る） */
+function foldersShown(list) {
+  const byId = new Map(list.map(f => [f.id, f]));
+  const roots = new Set();
+  const ok = new Set();
+  for (const f of list) {
+    const path = [];
+    let cur = f;
+    while (cur && !ok.has(cur.id) && !path.includes(cur)) {
+      path.push(cur);
+      if (!cur.parentId || roots.has(cur.id)) break;
+      const p = byId.get(cur.parentId);
+      if (!p) roots.add(cur.id);
+      else if (path.includes(p)) {
+        const ring = path.slice(path.indexOf(p));
+        roots.add(ring.reduce((a, b) => b.createdAt < a.createdAt || b.createdAt === a.createdAt && b.id < a.id ? b : a).id);
+      }
+      cur = p;
+    }
+    path.forEach(x => ok.add(x.id));
+  }
+  return roots.size ? list.map(f => roots.has(f.id) ? { ...f, parentId: null } : f) : list;
+}
 /** 名前でフォルダを探す（前後の空白と大文字小文字は区別しない・入れ子の中も探す）。
  *  クリップの取り込み（f）と Recall との分類合わせで同じものを使う（片方だけ別のフォルダを作らないように） */
 function findFolderByName(list, name) {
@@ -919,6 +945,18 @@ function htmlToText(s) {
   } catch (e) {
     return "";
   }
+}
+/** 検索の相手にする文字（v55）。以前は本文を HTML のまま見ていて、「div」「data」で画像や書式のあるメモがみな当たり、
+ *  書式や改行をまたぐ言葉は当たらなかった。リンクの URL でも探せる。1文字打つたびに作り直さないよう覚えておく */
+const knSearchCache = new WeakMap();
+function memoSearchText(m) {
+  let s = knSearchCache.get(m);
+  if (s == null) {
+    const hrefs = Array.from((m.body || "").matchAll(/\shref\s*=\s*"([^"]*)"/gi), x => unescapeKn(x[1]));
+    s = [m.title, htmlToText(m.body), ...(m.tags || []), ...(m.links || []), ...hrefs].join(" ").toLowerCase();
+    knSearchCache.set(m, s);
+  }
+  return s;
 }
 const KN_HTML_RE = /<\/?(a|b|i|u|s|em|strong|br|p|div|span|img|font|h[1-6]|ul|ol|li|blockquote|hr|pre|code|table|thead|tbody|tr|td|th)\b[^>]*>/i;
 function looksLikeHtmlKn(s) {
@@ -1335,6 +1373,42 @@ function readSharedAuto() {
    入口の「今すぐ全部同期」）は、押した直後にトークンを取ってからここへ来る。
    切れていたら gdNeedAuth を立て、次に気になり帳の中を押したときにつなぎ直す（App の中）。 */
 let gdNeedAuth = false;
+/* まだ Drive に送っていない変更があるかの印（v55）。以前は「3秒後に送る」予約を画面の中だけに持っていて、書いて
+   すぐ閉じる・電波の無い所で書く・ログインが切れている間に書くと、次に何か書くまで送られず、それでも「同期しました」と
+   出ていた。保存のたびに新しい番号を入れ、その番号のときの中身が Drive に載ったと分かったときだけ空にする
+   （送っている間に書いた分は番号が替わっているので、印が残る）。
+   空なら送り終えている。キーが無い（前の版から替えた直後）・同期の記録が無い（初めて・まとめて取り込んだあと）ときは
+   分からないので「?」とし、Drive の中身と見比べてから、違うときだけ送る */
+const GD_UNSENT_KEY = "kininari:gd:unsent";
+const GD_LOGIN_EVENT = "kn:login";   // カレンダーの操作などで Google につなぎ直したときの知らせ
+function gdUnsentMark() {
+  try {
+    localStorage.setItem(GD_UNSENT_KEY, uid());
+  } catch (e) {
+    // 入れられなければ消す（「分からない」になり、次に見比べて送る。「送り終えた」のままにしない）
+    try { localStorage.removeItem(GD_UNSENT_KEY); } catch (e2) {}
+  }
+}
+/** いまの印。★送る中身（readLive）を読む前に取っておき、載ったら gdUnsentClear に渡す */
+function gdUnsentRaw() {
+  try { return localStorage.getItem(GD_UNSENT_KEY); } catch (e) { return null; }
+}
+/** 印が raw のまま（＝そのあと何も書いていない）なら空にする */
+function gdUnsentClear(raw) {
+  if (gdUnsentRaw() !== raw) return;
+  try { localStorage.setItem(GD_UNSENT_KEY, ""); } catch (e) {}
+}
+/** 送っていない変更: "" 無い / "?" 分からない / それ以外 ある */
+function gdUnsent() {
+  const raw = gdUnsentRaw();
+  if (raw) return raw;
+  try {
+    if (raw === "" && localStorage.getItem("kininari:gd:sync")) return "";
+    // 触っていない見本だけなら、送るものは無い（つないだだけで見本を Drive に載せない）
+    const p = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") || {};
+    return (p.notebooks || []).length || (p.memos || []).some(m => !isUntouchedSeed(m)) ? "?" : "";
+  } catch (e) { return "?"; }
+}
 function gdTokenQuiet() {
   try {
     const D = gdNeed();
@@ -1487,6 +1561,7 @@ async function gdAttCleanup(D, token, memos, remote) {
   }
 }
 const GCAL_BASE = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
+const GD_UNSENT_MSG = "まだDriveに送っていない変更があります。";
 function syncErrMsg(e) {
   const m = String(e && e.message || e);
   if (m === GD_STALE_MSG) return m;
@@ -1550,13 +1625,24 @@ async function gcalInsert(token, memo) {
   });
 }
 async function gcalPatch(token, id, memo) {
-  return gdNeed().api(GCAL_BASE + "/" + encodeURIComponent(id), token, {
+  const ev = await gdNeed().api(GCAL_BASE + "/" + encodeURIComponent(id), token, {
     method: "PATCH",
     headers: {
       "Content-Type": "application/json"
     },
-    body: JSON.stringify(gcalResource(memo))
+    body: JSON.stringify(gcalPatchBody(memo))
   });
+  // カレンダー側で消した予定は、しばらく cancelled のまま残っていて PATCH が通ってしまう。見えない予定を直しても
+  // 「更新しました」と出るだけなので、無いもの（410）として扱い、登録し直してもらう（v55。tasks.html と同じ）
+  if (ev && ev.status === "cancelled") throw new Error("calendar 410");
+  return ev;
+}
+/** 更新のときに送る中身。PATCH は送った欄だけを書き換えるので、時刻のある予定と終日の予定を切り替えたときは、使わない
+ *  ほうを null で消す（両方残ると 400 で断られ、更新できなかった）。本文を空にしたことも空の説明で伝える（v55） */
+function gcalPatchBody(memo) {
+  const r = gcalResource(memo);
+  for (const k of ["start", "end"]) r[k] = r[k].date ? { ...r[k], dateTime: null, timeZone: null } : { ...r[k], date: null };
+  return { ...r, description: r.description || "" };
 }
 async function gcalDelete(token, id) {
   try {
@@ -1574,7 +1660,9 @@ async function gcalListUpcoming(token, maxResults) {
 }
 async function calRun(fn) {
   // ★ボタンのクリックから呼ばれる。ログイン画面を止められないよう、await を挟まずに頼む
+  const waiting = gdNeedAuth;
   const token = await gdGetToken(true);
+  if (waiting) window.dispatchEvent(new Event(GD_LOGIN_EVENT));   // 切れていて待たせていた同期も、このログインで続ける（v55）
   try {
     return await fn(token);
   } catch (e) {
@@ -1739,9 +1827,18 @@ async function ingestFiles(fileList) {
   }
   return out;
 }
+/** 貼り付けの中身が文字か（v55）。Excel の表などをコピーすると、HTML と一緒に、見た目を写した画像も付いてくる。
+ *  画像の方を取ると表が1枚の絵になってしまうので、HTML に文字があり、付いてきたのが画像だけなら文字として貼る
+ *  （画像のコピーに付いてくる HTML は <img> だけで、文字が無い） */
+function pasteIsText(dt) {
+  const files = Array.from(dt && dt.items || []).filter(it => it.kind === "file");
+  const html = dt && dt.getData("text/html") || "";
+  return !!html && files.every(it => (it.type || "").startsWith("image/")) && !!htmlToText(sanitizeMemoHtml(html)).trim();
+}
 function dropPasteHandlers(append) {
   return {
     onPaste: async e => {
+      if (pasteIsText(e.clipboardData)) return;
       const picked = [];
       const items = e.clipboardData && e.clipboardData.items || [];
       for (const it of items) {
@@ -1862,9 +1959,12 @@ function downscaleImageBlob(file, maxDim, quality) {
         h = Math.max(1, Math.round(h * scale));
         const c = document.createElement("canvas");
         c.width = w; c.height = h;
-        c.getContext("2d").drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
         const type = file.type === "image/png" && w * h < 240 * 240 ? "image/png" : "image/jpeg";
+        const g = c.getContext("2d");
+        // JPEG は透明を持てず、透けている所が黒くなるので、先に白で塗る（v55）
+        if (type === "image/jpeg") { g.fillStyle = "#fff"; g.fillRect(0, 0, w, h); }
+        g.drawImage(img, 0, 0, w, h);
+        URL.revokeObjectURL(url);
         try {
           c.toBlob(b => resolve(b || null), type, quality);
         } catch (e) { resolve(null); }
@@ -1917,9 +2017,12 @@ function downscaleImage(file, maxDim, quality) {
         const c = document.createElement("canvas");
         c.width = w;
         c.height = h;
-        c.getContext("2d").drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
         const type = file.type === "image/png" && w * h < 240 * 240 ? "image/png" : "image/jpeg";
+        const g = c.getContext("2d");
+        // JPEG は透明を持てず、透けている所が黒くなるので、先に白で塗る（v55）
+        if (type === "image/jpeg") { g.fillStyle = "#fff"; g.fillRect(0, 0, w, h); }
+        g.drawImage(img, 0, 0, w, h);
+        URL.revokeObjectURL(url);
         try {
           resolve(c.toDataURL(type, quality));
         } catch (e) {
@@ -2175,7 +2278,7 @@ function RichEditor({
         if (f) imgs.push(f);
       }
     }
-    if (imgs.length) {
+    if (imgs.length && !pasteIsText(e.clipboardData)) {
       e.preventDefault();
       e.stopPropagation();
       await insertImages(imgs);
@@ -2607,7 +2710,8 @@ function DateFields({
   date,
   time,
   onDate,
-  onTime
+  onTime,
+  onClear
 }) {
   return React.createElement("div", {
     className: "datefields"
@@ -2624,10 +2728,11 @@ function DateFields({
     value: time || "",
     disabled: !date,
     onChange: e => onTime(e.target.value || null)
-  })), date && React.createElement("button", {
+  })), (date || time) && React.createElement("button", {
     type: "button",
     className: "clear-date",
     onClick: () => {
+      if (onClear) return onClear();
       onDate(null);
       onTime(null);
     }
@@ -3080,7 +3185,7 @@ function MemoCard({
     onView: u => setViewer(u)
   }), React.createElement("div", {
     className: "card-actions"
-  }, memo.date && (memo.gcalEventId ? React.createElement("div", {
+  }, (memo.date || memo.gcalEventId) && (memo.gcalEventId ? React.createElement("div", {
     className: "gcal-wrap"
   }, React.createElement("span", {
     className: "gcal-ok"
@@ -3088,7 +3193,9 @@ function MemoCard({
     viewBox: "0 0 24 24"
   }, React.createElement("path", {
     d: "M20 6L9 17l-5-5"
-  })), "\u30AB\u30EC\u30F3\u30C0\u30FC\u767B\u9332\u6E08\u307F"), React.createElement("button", {
+  })), "\u30AB\u30EC\u30F3\u30C0\u30FC\u767B\u9332\u6E08\u307F"),
+  // 日付を消したあとも、予定はカレンダーに残っているので「解除」は出しておく（v55）
+  memo.date && React.createElement("button", {
     className: "mini",
     disabled: gcalBusy,
     onClick: calUpdate
@@ -3532,7 +3639,8 @@ function aiResultShape(p) {
   };
 }
 function AIPanel({
-  memos,
+  memos: opened,
+  allMemos,
   folders,
   apiKey,
   onSaveKey,
@@ -3547,7 +3655,11 @@ function AIPanel({
   const [groupsDone, setGroupsDone] = useState({});
   const [editKey, setEditKey] = useState(false);
   const [keyInput, setKeyInput] = useState(apiKey || "");
-  const byId = useMemo(() => Object.fromEntries(memos.map(m => [m.id, m])), [memos]);
+  const byId = useMemo(() => Object.fromEntries(allMemos.map(m => [m.id, m])), [allMemos]);
+  // 相手は、開いたときに並んでいたメモのまま（v55）。提案どおりフォルダへ移すと一覧から外れるので、
+  // いまの一覧を使うと、まだ採用していない残りの提案まで消えていた
+  const [targetIds] = useState(() => opened.map(m => m.id));
+  const memos = targetIds.map(id => byId[id]).filter(Boolean);
   const showKeyForm = !apiKey || editKey;
   const run = async k => {
     const key = k || apiKey;
@@ -3561,7 +3673,8 @@ function AIPanel({
       const compact = memos.slice(0, 40).map(m => ({
         id: m.id,
         title: m.title,
-        body: (m.body || "").slice(0, 120),
+        // 文字だけを送る（v55）。HTML のまま切ると、先頭が画像や書式のタグだけで埋まって中身が伝わらない
+        body: htmlToText(m.body).replace(/\s+/g, " ").trim().slice(0, 120),
         category: m.category,
         tags: m.tags || []
       }));
@@ -3575,7 +3688,7 @@ function AIPanel({
         },
         body: JSON.stringify({
           model: AI_MODEL,
-          max_tokens: 1000,
+          max_tokens: 16000,   // 1000 では、メモが40件あると返事が途中で切れて読めなかった（v55）
           system: AI_SYS,
           messages: [{
             role: "user",
@@ -3586,6 +3699,12 @@ function AIPanel({
       const data = await res.json();
       if (data.error) {
         setError((data.error.message || "APIエラー") + "（キーやモデル名をご確認ください）");
+        setLoading(false);
+        return;
+      }
+      if (data.stop_reason === "max_tokens") {
+        // 通信やキーのせいではないので、そう言わない（v55）
+        setError("AIの返事が長くなりすぎて、途中で切れました。フォルダを開くなどしてメモの数を減らしてから、もう一度お試しください。");
         setLoading(false);
         return;
       }
@@ -3704,6 +3823,7 @@ function AIPanel({
     const members = (g.ids || []).map(id => byId[id]).filter(Boolean);
     if (members.length < 2) return null;
     const done = groupsDone[i];
+    const have = !!findFolderByName(folders, g.name);
     return React.createElement("div", {
       className: "ai-grp",
       key: i
@@ -3718,16 +3838,16 @@ function AIPanel({
       className: "gmembers"
     }, members.map(m => m.title).join(" ・ ")), done ? React.createElement("span", {
       className: "applied-note"
-    }, "\u2713 \u30D5\u30A9\u30EB\u30C0\u3092\u4F5C\u6210\u3057\u307E\u3057\u305F") : React.createElement("button", {
+    }, done) : React.createElement("button", {
       className: "btn ghost small",
       onClick: () => {
         onCreateGroup(g.name, members.map(m => m.id));
         setGroupsDone(s => ({
           ...s,
-          [i]: true
+          [i]: have ? "✓ フォルダに移動しました" : "✓ フォルダを作成しました"
         }));
       }
-    }, "\u3053\u306E\u30D5\u30A9\u30EB\u30C0\u3092\u4F5C\u3063\u3066\u79FB\u52D5"));
+    }, have ? "このフォルダ（いまあるもの）に移動" : "このフォルダを作って移動"));
   })), React.createElement("p", {
     className: "ai-foot"
   }, "\u63D0\u6848\u306F\u305D\u306E\u307E\u307E\u63A1\u7528\u3057\u3066\u3082OK\u3002 ", React.createElement("button", {
@@ -3741,6 +3861,7 @@ function DataModal({
   onClose,
   gdCid,
   gdSync,
+  unsent,
   syncState,
   gdAuto,
   gdConnected,
@@ -3937,7 +4058,7 @@ function DataModal({
     className: "gd-status"
   }, React.createElement("span", {
     className: "gd-dot"
-  }), "\u9023\u643A\u6E08\u307F", gdSync ? ` ・ 最終同期 ${new Date(gdSync).toLocaleString()}` : ""), syncState && syncState.phase === "error" ? React.createElement("p", {
+  }), "\u9023\u643A\u6E08\u307F", gdSync ? ` ・ 最終同期 ${new Date(gdSync).toLocaleString()}` : "", unsent ? " ・ まだ送っていない変更があります" : ""), syncState && syncState.phase === "error" ? React.createElement("p", {
     className: "gd-err"
   }, "\u26A0\uFE0F \u81EA\u52D5\u540C\u671F\u304C\u6B62\u307E\u3063\u3066\u3044\u307E\u3059: ", syncState.msg || "原因不明") : null, React.createElement("div", {
     className: "data-actions"
@@ -4396,6 +4517,27 @@ function noteEstH(b) {
   const lines = Math.max(1, Math.ceil(htmlToText(h).length * 15 / Math.max(80, b.w))) + (h.match(/<(br|div|p|li|h\d)\b/gi) || []).length;
   return Math.min(4000, 28 * lines + 12);
 }
+/** 文字の箱が PC の紙（幅 w）で取る高さ（v55）。host の中に見えない箱をその場だけ作って測る（host の書体で測るため）。
+ *  live は画面に出ている箱（本文の中の画像の大きさを見る） */
+function noteTextH(host, html, w, live) {
+  const t = document.createElement("template");
+  t.innerHTML = html || "";
+  const shown = live ? live.querySelectorAll("img") : [];
+  t.content.querySelectorAll("img").forEach((im, i) => {
+    const r = shown[i], box = document.createElement("div");
+    box.style.cssText = "margin:6px 0;height:" + (r && r.naturalWidth ? Math.round(r.naturalHeight * Math.min(1, (w - 16) / r.naturalWidth)) : 0) + "px";
+    im.replaceWith(box);
+  });
+  const d = document.createElement("div");
+  d.className = "nb-text";
+  // text-size-adjust: スマホのブラウザは、画面より幅のある文章の文字を勝手に大きくする
+  d.style.cssText = "position:absolute;visibility:hidden;left:-9999px;top:0;-webkit-text-size-adjust:100%;text-size-adjust:100%;width:" + w + "px";
+  d.appendChild(t.content);
+  host.appendChild(d);
+  const h = d.offsetHeight;
+  d.remove();
+  return h;
+}
 const noteBottom = blocks => blocks.reduce((m, b) => Math.max(m, b.y + noteEstH(b)), 0);
 function noteStripImgs(html, kids) {
   if (!html || !kids.size || !/<img\b/i.test(html)) return html;
@@ -4590,7 +4732,7 @@ function sendMemoToTask(memo) {
     parent.postMessage({ nkToTask: {
       title: memo.title || "(無題)",
       note: htmlToText(memo.body || "").slice(0, 500),
-      date: memo.date || "", time: memo.time || ""
+      date: memo.date || "", time: memo.date && memo.time || ""
     } }, window.location.origin);
   } catch (e) {}
 }
@@ -5134,6 +5276,32 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
     if (undoSt.current.length > 100) undoSt.current.shift();
     redoSt.current = [];
   };
+  /** PC の紙での箱の高さ（v55）。スマホの表示は画面の幅で折り返して縦に並べるので、見えている高さは紙の高さではない。
+   *  見積もり（noteEstH）は長い文では実際より低く、書き足した文字が下の画像に隠れていた */
+  const pcHeight = b => {
+    const el = els.current[b.id];
+    if (!flowRef.current) return el ? el.offsetHeight : noteEstH(b);
+    if (b.t === "text") return rootRef.current ? noteTextH(rootRef.current, b.html, b.w, texts.current[b.id]) : noteEstH(b);
+    if (b.t === "img") {
+      const im = !b.h && el && el.querySelector("img");
+      return im && im.naturalWidth ? Math.round(b.w * im.naturalHeight / im.naturalWidth) : noteEstH(b);
+    }
+    return b.t === "pdf" && el && el.offsetWidth ? Math.round(el.offsetHeight * b.w / el.offsetWidth) : noteEstH(b);
+  };
+  /** スマホで書き足して箱が伸び（h0: 前の高さ）、PC の紙で下の箱に届くなら、下の箱をまとめて下げる（v55）。
+   *  間に行を足すのと同じで、上下の順も箱どうしの並びも変わらない。前から重なっていた箱は、わざと重ねたものかも
+   *  しれないので動かさない。縮んだときも詰めない */
+  const pushDown = (list, id, h0) => {
+    const b = list.find(x => x.id === id);
+    const h = b ? pcHeight(b) : 0;
+    if (h <= h0) return list;
+    const hit = list.filter(o => o !== b && o.y >= b.y + h0 && o.y < b.y + h + 8 && o.x < b.x + b.w && b.x < o.x + o.w);
+    if (!hit.length) return list;
+    const top = Math.min(...hit.map(o => o.y));
+    // PC とは書体がわずかに違うことがあるので、長い文ほど少し多めにあける
+    const d = snap8(b.y + h * 1.04 + 20 - top);
+    return list.map(o => o !== b && o.y >= top ? { ...o, y: o.y + d } : o);
+  };
   /** 自動で並べた箱（_auto）を、いま見えている位置で固定する。動かす・書く・足す前に呼ぶ */
   const materialize = () => {
     const cur = blocksRef.current;
@@ -5150,7 +5318,7 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
       } else {
         o.x = 24;
         o.y = snap8(yy);
-        yy += noteEstH(o) + 16;
+        yy += pcHeight(o) + 16;
       }
       return o;
     });
@@ -5168,8 +5336,14 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
   /** 文字の箱は、元に戻しても打った文字は戻さない（文字はブラウザの「元に戻す」に任せる） */
   const keepText = (target, cur) => {
     const byId = new Map(cur.map(b => [b.id, b]));
-    return target.map(b => b.t === "text" && byId.has(b.id) ? { ...b, html: byId.get(b.id).html } : b);
+    return settle(target.map(b => b.t === "text" && byId.has(b.id) ? { ...b, html: byId.get(b.id).html } : b), target);
   };
+  /** スマホで元に戻したとき: 箱は前（before）の位置に戻るが、そのあと書き足した文字はそのままなので、
+   *  また下の箱に届くなら下げる（v55） */
+  const settle = (list, before) => !flowRef.current ? list : noteOrder(before).reduce((l, b) => {
+    const now = b.t === "text" && l.find(x => x.id === b.id);
+    return now && now.html !== b.html ? pushDown(l, b.id, pcHeight(b)) : l;
+  }, list);
   const toCanvas = (cx, cy) => {
     const c = canvasRef.current;
     if (!c) return { x: 24, y: 24 };
@@ -5179,7 +5353,7 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
   };
   /** いちばん下の箱のさらに下 */
   const belowAll = () => {
-    if (flowRef.current) return { x: 24, y: snap8(noteBottom(blocksRef.current) + 24) };
+    if (flowRef.current) return { x: 24, y: snap8(materialize().reduce((m, b) => Math.max(m, b.y + pcHeight(b)), 0) + 24) };
     const c = canvasRef.current;
     let bottom = 0;
     if (c) for (const el of c.children) if (el.hasAttribute("data-bid")) bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
@@ -5314,7 +5488,10 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
       if (!b || b.html === html) return;
       // 書き始めた箱の場所は、次に貼るときの置き場所に使わない（重ならないように）
       if (lastPt.current && b.x === lastPt.current.x && b.y === lastPt.current.y) lastPt.current = null;
-      change(cur => cur.map(x => x.id === id ? { ...x, html } : x));
+      change(cur => {
+        const next = cur.map(x => x.id === id ? { ...x, html } : x);
+        return flowRef.current ? pushDown(next, id, pcHeight(cur.find(x => x.id === id))) : next;
+      });
     },
     textBlur(id, el) {
       if (editRef.current === id) {
@@ -5371,11 +5548,11 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
       commit(cur.filter(x => x.id !== id), true);
       selectId(null);
       if (targetRef.current === id) setTarget(null);
-      setUndoToast({ b, at: Date.now() });
+      setUndoToast({ b, before: cur, at: Date.now() });
       try { rootRef.current.focus({ preventScroll: true }); } catch (e) {}
     },
-    restore(b) {
-      change(cur => cur.some(x => x.id === b.id) ? cur : [...cur, b], { undo: true });
+    restore(b, before) {
+      change(cur => cur.some(x => x.id === b.id) ? cur : settle([...cur, b], before), { undo: true });
       selectId(b.id);
       setUndoToast(null);
       try { rootRef.current.focus({ preventScroll: true }); } catch (e) {}
@@ -5488,7 +5665,7 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
         }
       });
       if (!files.length && dt.files && dt.files.length) files.push(...Array.from(dt.files));
-      if (files.length) {
+      if (files.length && !pasteIsText(dt)) {
         e.preventDefault();
         insertFiles(files, insertPoint());
         return;
@@ -5532,7 +5709,7 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
         change(cur => [...cur, b], { undo: true });
         selectId(b.id);
         lastPt.current = null;
-        if (r.images.length) insertPastedImages(r.images, { x: b.x, y: b.y + noteEstH(b) + 16 });
+        if (r.images.length) insertPastedImages(r.images, { x: b.x, y: b.y + pcHeight(b) + 16 });
       } else if (r.images.length) insertPastedImages(r.images, p);
     },
     focusFirst() {
@@ -5754,7 +5931,7 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
       const b = { id: uid(), t: "text", x: pt.x, y: pt.y, w: NOTE_NEW_W, html: r.html };
       change(cur => [...cur, b], { undo: true });
       selectId(b.id);
-      if (r.images.length) insertPastedImages(r.images, { x: b.x, y: b.y + noteEstH(b) + 16 });
+      if (r.images.length) insertPastedImages(r.images, { x: b.x, y: b.y + pcHeight(b) + 16 });
     } else if (r.images.length) insertPastedImages(r.images, pt);
   };
   const onCanvasDown = e => {
@@ -5987,7 +6164,7 @@ const NoteCanvas = React.memo(function NoteCanvas({ memo, zoom, onZoom, flow, on
     "aria-label": flow ? "ページの中身" : "ページの中身（何も無い所を押すと文字の箱を作ります）"
   }, body), undoToast && React.createElement("div", { className: "nc-toast", role: "status" },
     React.createElement("span", null, "箱を消しました"),
-    React.createElement("button", { type: "button", onClick: () => impl.restore(undoToast.b) }, "元に戻す")),
+    React.createElement("button", { type: "button", onClick: () => impl.restore(undoToast.b, undoToast.before) }, "元に戻す")),
   linkDlg && React.createElement(LinkDialog, {
     init: linkDlg,
     onClose: cancelLink,
@@ -6113,7 +6290,7 @@ const NotePage = React.memo(function NotePage({ memo, folders, flatFolders, allT
         inShell && mi("タスクにする", act(() => sendMemoToTask(memo))),
         memo.date && !memo.gcalEventId && mi(gc.gcalBusy ? "登録中…" : "カレンダーに登録", act(gc.calRegister), { disabled: gc.gcalBusy }),
         memo.date && memo.gcalEventId && mi("カレンダーを更新", act(gc.calUpdate), { disabled: gc.gcalBusy }),
-        memo.date && memo.gcalEventId && mi("カレンダーから解除", act(gc.calUnregister), { disabled: gc.gcalBusy }),
+        memo.gcalEventId && mi("カレンダーから解除", act(gc.calUnregister), { disabled: gc.gcalBusy }),
         memo.date && React.createElement("a", {
           className: "np-mi",
           role: "menuitem",
@@ -6186,8 +6363,11 @@ const NotePage = React.memo(function NotePage({ memo, folders, flatFolders, allT
       React.createElement(DateFields, {
         date: memo.date,
         time: memo.time,
-        onDate: d => h.save(id, d ? { date: d } : { date: null, time: null, remind: null }),
-        onTime: t => h.save(id, { time: t })
+        // 日付の欄は、打ち直している途中（2月31日など、まだ日付になっていない間）も空になる。そこで時刻と通知まで
+        // 消していたため、日付を直しただけで両方なくなっていた。消すのは「消す」を押したときだけ（v55）
+        onDate: d => h.save(id, { date: d }),
+        onTime: t => h.save(id, { time: t }),
+        onClear: () => h.save(id, { date: null, time: null, remind: null })
       }),
       memo.date && React.createElement(ReminderField, { value: memo.remind ?? null, onChange: v => h.save(id, { remind: v }) })),
     React.createElement(NoteCanvas, { memo, zoom, onZoom, flow, onSave: canvasSave, onToast: h.toast, ctl }),
@@ -6751,7 +6931,8 @@ function NoteOverlay({ memo, onClose, folders, flatFolders, allTags, h, flow }) 
 
 function App() {
   const [memos, setMemos] = useState([]);
-  const [folders, setFolders] = useState([]);
+  const [rawFolders, setFolders] = useState([]);   // 保存してあるまま
+  const folders = useMemo(() => foldersShown(rawFolders), [rawFolders]);   // 画面に出す形（v55）
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [freshId, setFreshId] = useState(null);
@@ -6913,6 +7094,7 @@ function App() {
     }
   });
   const [toast, setToast] = useState(null);
+  const [unsent, setUnsent] = useState(() => !!gdUnsent());   // まだ送っていない変更があるか（表示用。v55）
   // 同期の状態。旧版は失敗しても完全に無言だったので、必ず画面に出す
   const [syncState, setSyncState] = useState({
     phase: "idle"
@@ -6989,16 +7171,22 @@ function App() {
     // 保存に失敗したのに画面にだけ載ると、そのあとの操作が全部保存に失敗し、再読み込みで消える。
     const atomic = !!(opts && opts.atomic);
     nextMemos = stamp ? stampUpdated(nextMemos, memos) : nextMemos;
-    nextFolders = stamp ? stampUpdated(nextFolders, folders) : nextFolders;
+    nextFolders = stamp ? stampUpdated(nextFolders, rawFolders) : nextFolders;
     if (!atomic) {
       setMemos(nextMemos);
       setFolders(nextFolders);
     }
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      const json = JSON.stringify({
         memos: nextMemos,
         notebooks: nextFolders
-      }));
+      });
+      const changed = json !== localStorage.getItem(STORAGE_KEY);
+      localStorage.setItem(STORAGE_KEY, json);
+      // 「まだ送っていない」の印（gdUnsent）。★中身を書いたあとに付ける（ほかのタブの送信が、印だけ新しく
+      // 中身は古いまま読んで、送り終えたことにしないように）。同じ内容の保存では付けない（v55）
+      if (changed && (stamp || opts.unsent)) gdUnsentMark();
+      setUnsent(!!gdUnsent());
       if (atomic) {
         setMemos(nextMemos);
         setFolders(nextFolders);
@@ -7013,7 +7201,7 @@ function App() {
       return false;
     }
   };
-  const saveMemos = next => persist(next, folders);
+  const saveMemos = next => persist(next, rawFolders);
   /** いま保存されている内容を読む。
    *  Driveへ送る中身は React の state ではなく必ずここから取る。state は
    *  レンダーごとのスナップショットなので、古いレンダーの関数（シェルからの
@@ -7296,6 +7484,7 @@ function App() {
   };
   useEffect(() => {
     const onStorage = e => {
+      if (e.key === GD_UNSENT_KEY || e.key === null) setUnsent(!!gdUnsent());
       if (e.key !== STORAGE_KEY || !e.newValue) return;
       try {
         const data = JSON.parse(e.newValue);
@@ -7378,34 +7567,44 @@ function App() {
     } catch (e) {}
   };
   /** データだけを差し替える。画面の状態（開いているフォルダ・検索文字列）は触らない。 */
-  const applyMerged = (im, inb) => {
+  const applyMerged = (im, inb, unsent) => {
     const m = (im || []).map(normalizeMemo);
     // 取り込んだメモの墓標は消す（せっかく戻したものが次の同期で再削除されないように）
     try {
       const ids = new Set(m.map(x => x.id));
       tombstonesSet(tombstonesGet().filter(t => !ids.has(t.id)));
     } catch (e) {}
-    persist(m, (inb || []).map(normalizeFolder), { stamp: false });
+    persist(m, (inb || []).map(normalizeFolder), { stamp: false, unsent });
     gcAttachments(m);
   };
   /** バックアップからの復元（データの共用の「読み込む」）。いまこの端末に無いメモ・フォルダ（消したもの）は、
    *  戻した時刻を更新時刻にして「同期済み」の印を外す（v53）。そのままだと、Drive にある削除の記録の方が
-   *  新しいため、戻したメモが次の同期（数秒後）でまた消えていた */
+   *  新しいため、戻したメモが次の同期（数秒後）でまた消えていた。
+   *  この端末にあるものも、中身が違えば同じようにする（v55）。以前は元の更新時刻のまま戻していたため、ほかの端末に
+   *  残っている（戻したかった方の）内容が「新しい」ことになり、次の同期で復元が取り消されていた。
+   *  中身が同じものは、いまのものをそのまま使う（更新時刻を進めない）。並び（ord）は中身とは別に、違うときだけ戻す */
   const importBackup = data => {
     const live = readLive();
-    const haveM = new Set((live.ok ? live.memos : memos).map(m => m.id));
-    const haveF = new Set((live.ok ? live.folders : folders).map(f => f.id));
     const now = Date.now();
-    const revive = (o, have) => {
-      if (!o || typeof o !== "object" || have.has(o.id)) return o;
-      const n = { ...o, updatedAt: now };
-      delete n.synced;
-      return n;
+    const sig = o => { const c = { ...o }; delete c.synced; return contentSig(c); };
+    const revive = (list, norm, cur) => {
+      const have = new Map(cur.map(o => [o.id, o]));
+      return (list || []).filter(o => o && typeof o === "object").map((o, i) => {
+        const b = norm(o, i), l = have.get(b.id);
+        let n = l;
+        if (!l || sig(b) !== sig(l)) {
+          // 時計の進んだ端末で書いたもの（更新時刻が未来）にも勝つように
+          n = { ...b, updatedAt: Math.max(now, l ? itemTime(l) + 1 : 0) };
+          delete n.synced;
+        }
+        if (l && memoOrdKey(b) !== memoOrdKey(l)) return { ...n, ord: memoOrdKey(b), ordAt: Math.max(now, (l.ordAt || 0) + 1) };
+        return l && n !== l ? { ...n, ord: l.ord, ordAt: l.ordAt } : n;
+      });
     };
     importData({
-      memos: (data.memos || []).map(m => revive(m, haveM)),
-      notebooks: (data.notebooks || []).map(f => revive(f, haveF))
-    });
+      memos: revive(data.memos, normalizeMemo, live.ok ? live.memos : memos),
+      notebooks: revive(data.notebooks, normalizeFolder, live.ok ? live.folders : rawFolders)
+    }, true);
   };
   /** バックアップの復元など、利用者が明示的に取り込んだときだけ使う。
    *  画面のリセットを含むので、裏で走る自動マージから呼んではいけない
@@ -7413,8 +7612,8 @@ function App() {
   const importData = ({
     memos: im,
     notebooks: inb
-  }) => {
-    applyMerged(im, inb);
+  }, unsent) => {
+    applyMerged(im, inb, unsent);
     setActiveFolder(null);
     setIncludeSub(false);
     setExpanded(new Set());
@@ -7481,7 +7680,7 @@ function App() {
     try { gdNeed().tokenClear(); } catch (e) {}
     try {
       // 添付の控えも捨てる（別のアカウントでつなぎ直したとき、載っていない画像を「載っている」と思わない）
-      ["kininari:gd:cid", "shared:gd:cid", "kininari:gd:file", "kininari:gd:sync", "kininari:gd:syncfile", GD_ATT_KEY, GD_ATT_GC_KEY].forEach(k => localStorage.removeItem(k));
+      ["kininari:gd:cid", "shared:gd:cid", "kininari:gd:file", "kininari:gd:sync", "kininari:gd:syncfile", GD_ATT_KEY, GD_ATT_GC_KEY, GD_UNSENT_KEY].forEach(k => localStorage.removeItem(k));
       localStorage.setItem("kininari:gd:auto", "0");
     } catch (e) {}
   };
@@ -7489,14 +7688,7 @@ function App() {
   useEffect(() => {
     if (!embedded) return;
     const report = () => {
-      try {
-        parent.postMessage({ nkSyncStatus: {
-          app: "kininari", label: "📝 気になり帳",
-          phase: gdSyncInfo().linked ? syncState.phase : "off",
-          at: gdSync ? new Date(gdSync).getTime() : (syncState.at || 0),
-          msg: syncState.msg || ""
-        } }, window.location.origin);
-      } catch (e) {}
+      try { parent.postMessage({ nkSyncStatus: syncReportRef.current() }, window.location.origin); } catch (e) {}
     };
     const onMsg = e => {
       // 命令を受け付けるのはシェル（同一オリジン）からだけにする
@@ -7526,7 +7718,25 @@ function App() {
     window.addEventListener("message", onMsg);
     report();
     return () => window.removeEventListener("message", onMsg);
-  }, [embedded, syncState, gdSync, gdLinked]);
+  }, [embedded, syncState, gdSync, gdLinked, unsent, gdAuto]);
+  /** 入口の☁に知らせる状態。送っていない変更があるときは「同期しました」（ok）と言わない（v55）。自動で送る前の
+   *  数秒は「同期中」、自動同期が OFF・失敗しているときは、その理由と一緒に伝える。
+   *  いつも最新の描画のものを使う（以前は「今すぐ全部同期」が終わったあとに、始める前の状態を送り返していた） */
+  const syncReportRef = useRef(null);
+  syncReportRef.current = () => {
+    let phase = gdSyncInfo().linked ? syncState.phase : "off";
+    let msg = syncState.msg || "";
+    if (gdUnsent()) {
+      if (phase === "error") msg = GD_UNSENT_MSG + msg;
+      else if (phase === "ok" || phase === "idle") {
+        phase = gdAuto ? "syncing" : "error";
+        if (!gdAuto) msg = GD_UNSENT_MSG + "自動同期がOFFです。";
+      }
+    }
+    return { app: "kininari", label: "📝 気になり帳", phase, at: syncShownAt(), msg };
+  };
+  // 最後に Drive と合わせた時刻。何も変わっていなくて書き込まなかった同期も、合わせたことに数える
+  const syncShownAt = () => Math.max(gdSync ? new Date(gdSync).getTime() || 0 : 0, syncState.phase === "ok" ? syncState.at || 0 : 0);
 
   // 同期の状態（ファイルIDと最終同期時刻）は state ではなく保存先から読む。送信は前のレンダーの
   // 関数のまま続けて走ることがあり、state だと直前の同期時刻が古いまま見えるため。
@@ -7640,10 +7850,11 @@ function App() {
       });
     }
     let remoteOk = true;   // 同期ファイルを読めたか（読めなかった回は、Drive上の添付を片付けない）
-    let meta, upMemos, upFolders, rev;
+    let meta, upMemos, upFolders, mark;
     for (let tries = 1; ; tries++) {
       let remote = null;
-      if (id && (!known || (cur.modifiedTime && cur.modifiedTime > known))) {
+      // 送り残しがあるか分からない（gdUnsent が "?"）ときは、Drive が新しくなっていなくても中身を見比べる（v55）
+      if (id && (!known || gdUnsent() === "?" || (cur.modifiedTime && cur.modifiedTime > known))) {
         const obj = JSON.parse(await D.download(token, id, "text"));
         if (obj && Array.isArray(obj.memos)) {
           // まだ更新していない端末は、画像を同期ファイルに埋め込んで送ってくる。端末に無いものだけ入れる
@@ -7656,24 +7867,38 @@ function App() {
       //   その間に付けた復習や追加したメモが巻き戻って消えていた。ここから applyMerged
       //   までは await を挟まない（読んでから書くまでの間に変更が割り込まない）。
       // 読めなかったときは、空のデータでDriveを上書きしてしまうより中止する。
+      mark = gdUnsentRaw();   // 中身より先に読む（ここより後の保存は、印が替わるので送り残しとして残る）
       const live = readLive();
       if (!live.ok) throw new Error("保存データを読めなかったため中止しました");
       upMemos = live.memos;
       upFolders = live.folders;
+      // 変えたところが無ければ、Drive には書かない（v55。開くたび・戻るたびに確かめるようになったため）
+      let send = !id || !remoteOk || !!gdUnsent();
       if (remote) {
         const tombs = tombstonesMerge(remote.deleted);
         const remoteMemos = (remote.memos || []).map(normalizeMemo);
+        const remoteFolders = (remote.notebooks || []).map(normalizeFolder);
         // すでにメモのあるDriveへ初めてつなぐときは、触っていない見本のメモは持ち込まない
         if (!lastSync && remoteMemos.length) upMemos = upMemos.filter(m => !isUntouchedSeed(m));
         upMemos = mergeById(upMemos, remoteMemos, lastSync, tombs);
-        upFolders = mergeById(upFolders, (remote.notebooks || []).map(normalizeFolder), lastSync, tombs);
+        upFolders = mergeById(upFolders, remoteFolders, lastSync, tombs);
+        // 混ぜた結果が Drive と同じなら送るものは無い（前の版の端末が画像を埋め込んでいるときは、外して書き直す）
+        const same = itemSig({ m: upMemos, f: upFolders }) === itemSig({ m: remoteMemos, f: remoteFolders });
+        send = !same || (remote.files || []).length > 0;
+        if (!same && !mark) {
+          gdUnsentMark();   // 送れなかったときに、送り残しとして残るように
+          mark = gdUnsentRaw();
+        }
         skipPush.current = true;
         // ローカルへはまだ印を付けずに反映する。印を付けるのは送信できたあと。
         applyMerged(upMemos, upFolders);
       }
-      rev = localRev.current;   // ここまでの変更は、送る中身に入っている
       // 添付は同期ファイルより先に送る（同期ファイルが指している画像が、まだDriveに無いことが無いように）
       await gdAttUpload(D, token, upMemos);
+      if (!send) {
+        meta = cur;
+        break;
+      }
       const content = JSON.stringify(buildSyncObject(markSynced(upMemos), markSynced(upFolders)));
       if (!id) {
         meta = await D.upload(token, { name: GD_FILE_NAME, space: "drive", content, mime: "application/json" });
@@ -7700,10 +7925,12 @@ function App() {
     gdSetFile(id);
     gdSetSyncFile(id);
     gdSetSyncTime(meta.modifiedTime || new Date().toISOString());
+    gdUnsentClear(mark);
+    setUnsent(!!gdUnsent());
     setGdLinked(true);
     // 送っている間に付けた変更は、まだDriveに無い。自動同期中で送信の予約も無ければ入れておく
     // （ここで取りこぼすと、次に何か編集するまでDriveに載らない）
-    if (localRev.current !== rev && gdSyncInfo().auto && !pushTimer.current) schedulePush();
+    if (gdUnsent() && gdSyncInfo().auto && !pushTimer.current) schedulePush();
     // ほかの端末のメモを取り込んだときは、その添付を裏で取ってくる
     gdFetchAtts();
     // 1日1回、どのメモからも使われていない古い添付を Drive から片付ける。送信が終わってから
@@ -7728,7 +7955,10 @@ function App() {
   gdPushRef.current = gdPush;
   // 「Driveへ保存」「Driveから取得」は利用者の操作。ログインが切れていたら、クリックの中で
   // （await を挟まずに）取り直す。同期の列に並んだあとで頼むと、ログイン画面を止められてしまう。
-  const gdByHand = fn => () => gdGetToken(true).then(() => fn());
+  const gdByHand = fn => () => gdGetToken(true).then(() => fn()).then(r => {
+    setSyncState({ phase: "ok", at: Date.now() });   // 前の失敗の表示を残さない（v55）
+    return r;
+  });
   // 「Driveから取得」＝Driveの内容で置き換える（確認は DataModal で取る）。
   // 送信の途中に割り込むと、置き換えた直後に古い送信結果と食い違うので、同期の列に並べる。
   const gdPull = () => runSync(() => gdLocked(async D => {
@@ -7750,8 +7980,10 @@ function App() {
     });
     gdSetFile(id);
     gdSetSyncFile(id);
-    setGdLinked(true);
     gdSetSyncTime(meta.modifiedTime || new Date().toISOString());
+    gdUnsentClear(gdUnsentRaw());   // 丸ごと Drive の内容にしたので、送り残しは無い（v55）
+    setUnsent(!!gdUnsent());
+    setGdLinked(true);
   })).then(() => gdFetchAtts());
   /** Driveの方が新しければ取り込んでマージする（この端末の変更は消さない）。
    *  開いたとき・画面に戻ったとき・集中復習を始める前に使う。 */
@@ -7777,6 +8009,7 @@ function App() {
       memos: [],
       notebooks: []
     };
+    const mark = gdUnsentRaw();
     try {
       const v = localStorage.getItem(STORAGE_KEY);
       if (v) localData = JSON.parse(v) || localData;
@@ -7803,6 +8036,8 @@ function App() {
     gdSetFile(id);
     gdSetSyncFile(id);
     gdSetSyncTime(meta.modifiedTime);
+    if (same) gdUnsentClear(mark);else gdUnsentMark();   // 違えば、この端末にだけある分がまだ送れていない（v55）
+    setUnsent(!!gdUnsent());
     return true;
   })).then(r => {
     // 取り込んだメモの添付（と、前回取りそびれた分）を裏で取ってくる
@@ -7817,10 +8052,20 @@ function App() {
     return false;
   });
   const canAutoSync = !loading && gdAuto && !!gdCid && gdLinked;
+  /** すぐに送る（予約があれば取り消す）。送る前に Drive の分を取り込んで混ぜるので、取り込みもこれで済む */
+  const pushNow = () => {
+    if (pushTimer.current) clearTimeout(pushTimer.current);
+    pushTimer.current = null;
+    setSyncState({ phase: "syncing" });
+    return (gdPushRef.current || gdPush)().then(() => setSyncState({ phase: "ok", at: Date.now() }))
+      .catch(e => setSyncState({ phase: "error", at: Date.now(), msg: syncErrMsg(e) }));
+  };
   useEffect(() => {
     if (loading || !gdAuto || !gdCid || !gdLinked) return;
     let alive = true;
-    gdPullMerge().then(() => {
+    // 取り込んだあと、前に開いていたときの送り残しがあれば送る（v55）。以前は取り込むだけで、Drive が変わっていなければ
+    // 何もしなかった。先に取り込むのは、送る側は添付の一覧も見るので、ほかの端末のメモが出るのが遅くなるため
+    gdPullMerge().then(() => gdUnsent() ? gdPushRef.current() : null).then(() => {
       if (alive) setSyncState({ phase: "ok", at: Date.now() });
     }).catch(e => {
       // 旧版はここで完全に握りつぶしていたため、同期が止まっても気づけなかった
@@ -7837,9 +8082,7 @@ function App() {
     const was = autoWas.current;
     autoWas.current = gdAuto;
     if (!gdAuto || was || loading || !gdSyncInfo().linked) return;
-    setSyncState({ phase: "syncing" });
-    (gdPushRef.current || gdPush)().then(() => setSyncState({ phase: "ok", at: Date.now() }))
-      .catch(e => setSyncState({ phase: "error", at: Date.now(), msg: syncErrMsg(e) }));
+    pushNow();
   }, [gdAuto]);
   /* ログインが切れていて同期できなかったら（gdNeedAuth）、次に気になり帳の中を押したときにつなぎ直す（v51）。
      ログイン画面を出せるのは押した直後だけなので、click の中で頼む（pointerdown では、スマホの指はまだ
@@ -7854,7 +8097,7 @@ function App() {
       const st = gdSyncInfo();
       const D = gdDrive();
       if (!st.linked || !st.auto || !D) return;
-      if (D.tokenRead(D.STD_SCOPE)) { gdNeedAuth = false; return; }
+      if (D.tokenRead(D.STD_SCOPE)) { gdNeedAuth = false; pullOnReturnRef.current(true); return; }
       const t = e.target;
       if (t && t.closest && t.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
       authAsking.current = true;
@@ -7884,11 +8127,22 @@ function App() {
   // 開いたままのタブでも、画面に戻ってきたら他端末の変更（スマホでの復習など）を取り込む。
   // 取り込まないと、もう済んだ復習が「今日の復習」に残り、ここで答えると向こうの記録を
   // 上書きしてしまう（メモ単位で新しい方が勝つため）。通信を増やしすぎないよう1分に1回まで。
-  pullOnReturnRef.current = () => {
+  // 送り残しがあれば、1分を待たずに送る（v55。電波の無い所で書いた分・ログインが切れていた間に書いた分）。
+  // now: 電波が戻った・ログインし直したとき
+  pullOnReturnRef.current = now => {
     if (!canAutoSync) return;
-    if (Date.now() - lastPullAt.current < 60000) return;
+    const left = !!gdUnsent();
+    if (left && pushTimer.current) return;   // まもなく送る
+    if (!now && Date.now() - lastPullAt.current < (left ? 5000 : 60000)) return;
     lastPullAt.current = Date.now();
-    pullAndReport();
+    if (left) pushNow();else pullAndReport();
+  };
+  /* 画面を離れる・閉じるときは、3秒を待たずに送りはじめる（v55）。閉じるのが先で送り切れなくても、印（gdUnsent）が
+     残っているので次に開いたときに送る。ノートの自動保存（useNoteSaver）は document で受けているので、そのあとに
+     なるよう window で受ける */
+  const flushRef = useRef(null);
+  flushRef.current = () => {
+    if (canAutoSync && gdUnsent()) pushNow();
   };
   useEffect(() => {
     const onBack = () => {
@@ -7897,9 +8151,34 @@ function App() {
     };
     document.addEventListener("visibilitychange", onBack);
     window.addEventListener("focus", onBack);
+    const onLeave = e => { if (e.type === "pagehide" || document.visibilityState === "hidden") flushRef.current(); };
+    window.addEventListener("visibilitychange", onLeave);
+    window.addEventListener("pagehide", onLeave);
+    // 電波が戻った直後はまだつながらないことがあるので、少し待つ
+    let netT = null;
+    const onLine = () => {
+      clearTimeout(netT);
+      netT = setTimeout(() => pullOnReturnRef.current(true), 1500);
+    };
+    window.addEventListener("online", onLine);
+    // ほかのタブ（ほかのアプリ）やカレンダーの操作でログインし直されたら、待たせていた同期を続ける
+    const onLogin = e => {
+      const D = gdDrive();
+      if (e.type === "storage" && e.key !== "shared:gd:token" || !gdNeedAuth || !D || !D.tokenRead(D.STD_SCOPE)) return;
+      gdNeedAuth = false;
+      pullOnReturnRef.current(true);
+    };
+    window.addEventListener("storage", onLogin);
+    window.addEventListener(GD_LOGIN_EVENT, onLogin);
     return () => {
       document.removeEventListener("visibilitychange", onBack);
       window.removeEventListener("focus", onBack);
+      window.removeEventListener("visibilitychange", onLeave);
+      window.removeEventListener("pagehide", onLeave);
+      clearTimeout(netT);
+      window.removeEventListener("online", onLine);
+      window.removeEventListener("storage", onLogin);
+      window.removeEventListener(GD_LOGIN_EVENT, onLogin);
     };
   }, []);
   useEffect(() => {
@@ -7914,8 +8193,8 @@ function App() {
       skipPush.current = false;
       if (!userChanged) return;
     }
-    schedulePush();
-  }, [memos, folders]);
+    if (gdUnsent()) schedulePush();   // 同じ内容の保存では送らない（v55）
+  }, [memos, rawFolders]);
   // 予約した送信を止めるのは画面を閉じるときだけ
   useEffect(() => () => {
     if (pushTimer.current) clearTimeout(pushTimer.current);
@@ -8006,28 +8285,29 @@ function App() {
   };
   const fireReminder = m => {
     const body = [m.category, m.date ? fmtDate(m.date, m.time) : ""].filter(Boolean).join(" · ");
-    let shown = false;
+    const title = "⏰ " + (m.title || "タスク"), tag = "kininari-" + m.id;
+    const band = () => setToast({ title, body });
+    let granted = false;
     try {
-      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-        const n = new Notification("⏰ " + (m.title || "タスク"), {
-          body,
-          tag: "kininari-" + m.id
-        });
+      granted = typeof Notification !== "undefined" && Notification.permission === "granted";
+      if (granted) {
+        const n = new Notification(title, { body, tag });
         n.onclick = () => {
           try {
             window.focus();
           } catch (e) {}
           n.close();
         };
-        shown = true;
+        return;
       }
     } catch (e) {}
-    if (!shown) {
-      setToast({
-        title: "⏰ " + (m.title || "タスク"),
-        body
-      });
-    }
+    // Android の Chrome は、ページからの new Notification() を断る。Service Worker からなら出せる（v55。
+    // tasks.html と同じ。押したときは sw.js の notificationclick が画面を前に出す）。出せなければ画面の帯で
+    if (!granted || !("serviceWorker" in navigator)) return band();
+    navigator.serviceWorker.getRegistration().then(reg => {
+      if (!reg || !reg.active || !reg.showNotification) return band();
+      return reg.showNotification(title, { body, tag, data: { url: location.href } });
+    }).catch(band);
   };
   useEffect(() => {
     if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
@@ -8046,6 +8326,10 @@ function App() {
         if (tt == null || tt > now) return;
         const key = m.id + "@" + tt;
         if (notifiedRef.current.has(key)) return;
+        // いま直したばかりなら、次の回（30秒後まで）に見る。日付を打っている途中の値（12月と打つ途中の1月など）が
+        // 過去の日になり、打っただけで通知が出ていた（v55）
+        const ago = now - itemTime(m);
+        if (notifyInited.current && ago >= 0 && ago < 10000) return;
         notifiedRef.current.add(key);
         if (notifyInited.current && notifyOn) fireReminder(m);
       });
@@ -8151,7 +8435,7 @@ function App() {
       pinned: false,
       createdAt: Date.now()
     };
-    persist([m, ...memos], folders);
+    persist([m, ...memos], rawFolders);
     setFreshId(m.id);
     setTimeout(() => setFreshId(f => f === m.id ? null : f), 1400);
     setNt("");
@@ -8191,9 +8475,16 @@ function App() {
     const target = memos.find(m => m.id === id);
     let name = target && target.title || "このメモ";
     if (name.length > 24) name = name.slice(0, 24) + "…";
+    const eid = target && target.gcalEventId;
     if (!window.confirm(`「${name}」を削除しますか？\nこの操作は取り消せません。`)) return;
+    // 予定の番号はメモと一緒に消えるので、いま消さないとアプリからは消せなくなる。どうするかは選んでもらう（v55）
+    const evToo = !!eid && window.confirm(`Googleカレンダーに登録した「${name}」の予定も消しますか？\n\nOK … 予定も消す\nキャンセル … 予定はカレンダーに残す（メモは削除します）`);
     tombstonesAdd(id); // 他の端末にも削除を伝える
     saveMemos(memos.filter(m => m.id !== id));
+    // 押したその場で頼むので、ログインが切れていればログイン画面も出せる
+    if (evToo) calRun(tk => gcalDelete(tk, eid)).then(
+      () => setToast({ title: "メモとカレンダーの予定を削除しました", body: "" }),
+      () => setToast({ title: "カレンダーの予定が残っています", body: `メモは削除しましたが、予定「${name}」を消せませんでした。Googleカレンダーを開いて消してください。` }));
   };
   const applyTag = (id, tag) => saveMemos(memos.map(m => m.id === id ? {
     ...m,
@@ -8206,7 +8497,7 @@ function App() {
   const createFolder = (name, parentId) => {
     // 土台は保存されている内容（Recall からの分類合わせなど、画面の描き直しより先に保存された変更を消さない）
     const live = readLive();
-    const curM = live.ok ? live.memos : memos, curF = live.ok ? live.folders : folders;
+    const curM = live.ok ? live.memos : memos, curF = live.ok ? live.folders : rawFolders;
     const f = {
       id: uid(),
       name: (name || "新しいフォルダ").trim() || "新しいフォルダ",
@@ -8227,27 +8518,30 @@ function App() {
     createFolder(name, parentId);
     setExpanded(s => new Set(s).add(parentId));
   };
-  const renameFolder = (id, name) => persist(memos, folders.map(f => f.id === id ? {
+  const renameFolder = (id, name) => persist(memos, rawFolders.map(f => f.id === id ? {
     ...f,
     name
   } : f));
-  const togglePinFolder = id => persist(memos, folders.map(f => f.id === id ? {
+  const togglePinFolder = id => persist(memos, rawFolders.map(f => f.id === id ? {
     ...f,
     pinned: !f.pinned
   } : f));
   const moveFolder = (id, target) => {
     if (target === id) return;
     if (target != null && descendantsOf(id).includes(target)) return;
+    // 見えている形（folders）を土台にする。保存されている輪のまま動かすと、別の輪ができる
     persist(memos, folders.map(f => f.id === id ? {
       ...f,
       parentId: target
     } : f));
   };
   const createGroup = (name, ids) => {
-    const f = {
+    // 同じ名前のフォルダがあれば、そこへ入れる（以前は同じ名前のフォルダがもう1つできた。v55）
+    const have = findFolderByName(rawFolders, name);
+    const f = have || {
       id: uid(),
       name: name.trim() || "新しいフォルダ",
-      color: NB_COLORS[folders.length % NB_COLORS.length],
+      color: NB_COLORS[rawFolders.length % NB_COLORS.length],
       parentId: null,
       pinned: false,
       createdAt: Date.now()
@@ -8255,7 +8549,7 @@ function App() {
     persist(memos.map(m => ids.includes(m.id) ? {
       ...m,
       notebookId: f.id
-    } : m), [...folders, f]);
+    } : m), have ? rawFolders : [...rawFolders, f]);
   };
   const deleteFolder = id => {
     const target = folders.find(f => f.id === id);
@@ -8307,8 +8601,8 @@ function App() {
     if (catFilter !== "all" && m.category !== catFilter) return false;
     if (tagFilter && !(m.tags || []).includes(tagFilter)) return false;
     if (searching) {
-      const s = (m.title + " " + (m.body || "") + " " + (m.tags || []).join(" ")).toLowerCase();
-      if (!s.includes(q.trim().toLowerCase())) return false;
+      const s = memoSearchText(m);
+      if (!q.toLowerCase().split(/\s+/).every(w => s.includes(w))) return false;
     }
     return true;
   };
@@ -8398,8 +8692,8 @@ function App() {
   const actionsFolder = folders.find(f => f.id === actionsId);
   const backupData = useMemo(() => ({
     memos,
-    notebooks: folders
-  }), [memos, folders]);
+    notebooks: rawFolders
+  }), [memos, rawFolders]);
   const hasSubsHere = childrenOf(activeFolder).length > 0;
   // ── ノート表示 ──────────────────────────────
   const noteMode = viewMode === "note";
@@ -8435,7 +8729,8 @@ function App() {
     className: "data-btn" + (syncState.phase === "error" ? " sync-err" : syncState.phase === "syncing" ? " sync-busy" : ""),
     style: embedded ? { display: "none" } : undefined,
     onClick: () => setDataOpen(true),
-    title: syncState.phase === "error" ? syncState.msg || "同期に失敗しました" : syncState.phase === "syncing" ? "同期中…" : syncState.phase === "ok" ? "同期しました" : "端末間でデータを引き継ぐ",
+    title: syncState.phase === "error" ? (unsent ? GD_UNSENT_MSG : "") + (syncState.msg || "同期に失敗しました") : syncState.phase === "syncing" ? "同期中…"
+      : gdLinked && unsent ? GD_UNSENT_MSG + (gdAuto ? "このあと自動で送ります。" : "自動同期がOFFです。") : syncState.phase === "ok" ? "同期しました" : "端末間でデータを引き継ぐ",
     "aria-label": "\u7AEF\u672B\u9593\u3067\u30C7\u30FC\u30BF\u3092\u5F15\u304D\u7D99\u3050"
   }, React.createElement(SyncIcon, null)));
   const viewSwitchEl = React.createElement(ViewSwitch, { mode: viewMode, onChange: setViewMode });
@@ -8641,7 +8936,7 @@ function App() {
       createdAt: Date.now()
     });
     const live = readLive();
-    persist([m, ...(live.ok ? live.memos : memos)], live.ok ? live.folders : folders);
+    persist([m, ...(live.ok ? live.memos : memos)], live.ok ? live.folders : rawFolders);
     setNoteSel({ f: noteSel.f, p: m.id });
     setNoteFresh(m.id);
   };
@@ -9040,9 +9335,8 @@ function App() {
     onDelete: del,
     onSave: save,
     onTagClick: setTagFilter,
-    onSetGcal: (id, eid) => save(id, {
-      gcalEventId: eid
-    }),
+    // 登録の返事を待つ間に同期や別の編集が入ることがあるので、いま保存されている内容に書く（v55）
+    onSetGcal: (id, eid) => updateLive(id, m => ({ ...m, gcalEventId: eid })),
     onToast: setToast,
     onOpenNote: setNoteOverlay,
     rank: manualOn ? i + 1 : null,
@@ -9076,6 +9370,7 @@ function App() {
     onDelete: deleteFolder
   }), aiOpen && React.createElement(AIPanel, {
     memos: noteMode ? notePages : subtreeMemos,
+    allMemos: memos,
     folders: folders,
     apiKey: apiKey,
     onSaveKey: saveKey,
@@ -9088,7 +9383,8 @@ function App() {
     onImport: importBackup,
     onClose: () => setDataOpen(false),
     gdCid: gdCid,
-    gdSync: gdSync,
+    gdSync: syncShownAt(),
+    unsent: unsent,
     syncState: syncState,
     gdAuto: gdAuto,
     gdConnected: gdLinked,
