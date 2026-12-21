@@ -433,7 +433,7 @@ body{ font-family:"Zen Kaku Gothic New","Hiragino Kaku Gothic ProN","Yu Gothic",
 
                 <div class="find-box">
                     <div class="search-box">
-                        <input type="text" id="searchInput" placeholder="🔍 タイトル/本文検索..." onkeyup="filterEntries()">
+                        <input type="text" id="searchInput" placeholder="🔍 タイトル/本文検索..." oninput="filterEntries()">
                     </div>
                     <div class="tag-area" id="tagArea">
                         <div class="tag-area-head">
@@ -850,6 +850,8 @@ body{ font-family:"Zen Kaku Gothic New","Hiragino Kaku Gothic ProN","Yu Gothic",
         const DEFAULT_ENTRY_TITLE = '今日の出来事';
         // ロック中に「今日を書く」を押した日。解除できたら続けてその日を開く（解除をやめたら忘れる）
         let pendingWriteDate = null;
+        // ロック中に「Markdownで書き出す」を押した。解除できたら続けて書き出す（v55）
+        let pendingMarkdown = false;
 
 // ---- Phase1: autosave + dirty indicator + navigation guard ----
 let isDirty = false;
@@ -869,6 +871,8 @@ let storageLoadFailed = false;
 // このタブが最後に読んだ・書いた diaryEntries の中身。保存のときに食い違っていれば、
 // 別のタブ（PWAの窓とブラウザのタブなど）が書いたので、先に取り込む（absorbOtherTab）
 let lastStoredRaw = null;
+// lastStoredRaw のときの日記ごとの時刻と、開いている日記の中身（別のタブの分と混ぜるときの元。v55）
+let tabSeen = { at: {}, docs: new Map() };
 // 別のタブで暗号化の設定が変わり、こちらの鍵では読めなくなった（読み込み直すまで保存しない）
 let storageConflict = null;
 // 起動時の読み込み（loadEntriesFromStorage）が済んだか。済む前の「別のタブが保存した」は見送る
@@ -1224,6 +1228,7 @@ function updateSaveStatus() {
 // 編集の通し番号。保存は await を挟むので、その間に打った文字まで「保存済み」にしないよう、
 // 保存を始めたときから番号が進んでいないときだけ未保存の印を外す
 let editGen = 0;
+let dateTyping = false;   // 日付欄をキーボードで打っている途中（まだ日記を移していない）
 function markDirty() {
   isDirty = true;
   editGen++;
@@ -1277,7 +1282,7 @@ async function flushPendingEditsForSync() {
   if (autoSaveTimer) { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
   const target = currentEntry;
   const prevUpdatedAt = target.updatedAt;
-  const stamp = new Date().toISOString();
+  const stamp = stampAfter(target);
   const gen = editGen;
   target.updatedAt = stamp;
   const ok = await saveEntriesToStorage();
@@ -1298,19 +1303,133 @@ async function flushPendingEditsForSync() {
 // 見つからない＝他端末で削除された場合に currentEntry=null のまま古いエディタDOMを
 // 残すと、入力のたびに currentEntry.content で例外が出て、打った文章が
 // どこにも保存されないまま黙って消える（B-2）。その場で閉じて必ず知らせる。
+// 残っていれば、画面をマージした中身に合わせる（showMergedInEditor）。
 // 戻り値: 開いていた日記が消えたら true。
 function rebindCurrentEntryAfterMerge() {
   if (!currentEntry) return false;
   const next = entries.find(x => x.id === currentEntry.id)
             || entries.find(x => x.date === currentEntry.date)
             || null;
-  if (next) { currentEntry = next; return false; }
+  if (next) { currentEntry = next; showMergedInEditor(); return false; }
   currentEntry = null;
   if (autoSaveTimer) { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
   isDirty = false;
   renderEditor();
   showToast('開いていた日記は他の端末で削除されました', 'warning');
   return true;
+}
+
+/* ── マージした中身を、書いている画面に出す（v55）─────────────────────
+   以前は取り込みのたびに編集画面を丸ごと作り直していた。中身が変わっていなくてもカーソルが外れて、
+   続けて打った文字がどこにも入らず、打ちかけのタグも消えた。打っている最中なら画面はそのままで、
+   次の1文字で画面の（古い）本文が保存され、混ぜたばかりのほかの端末の文が消えていた。
+   いまは、変わった段落だけを画面に足し引きする。カーソルのある段落・タグ欄・元に戻すの履歴は残す。
+   日本語の変換中は画面を触ると変換が切れるので、終わるまで待つ（editorHold）。そのあいだに打った文字は、
+   届いた分を混ぜてから保存する（editorContentNow）。 */
+let editorHold = null;    // 変換が終わるのを待っている分 { body, title }。それぞれ { base: 届いたときの画面, incoming: 混ぜた中身 }
+let composingIn = null;   // 変換中の欄（要素）
+document.addEventListener('compositionstart', (e) => { composingIn = e.target; });
+document.addEventListener('compositionend', () => {
+  composingIn = null;
+  // 変換の後始末（最後の input）が済んでから出す。もう次の変換が始まっていたら、それが終わるまで待つ
+  setTimeout(() => { if (editorHold && !composingIn) { editorHold = null; showMergedInEditor(); } }, 0);
+});
+/** いまの本文（保存する形）。画面に出すのを待っている分があれば、それも混ぜる */
+function editorContentNow(editor) {
+  const html = serializeEditor(editor), h = editorHold && editorHold.body;
+  return h ? mergeHtml3(html, h.incoming, h.base) : html;
+}
+function showMergedInEditor() {
+  const editor = rteEditor();
+  if (!editor || !currentEntry) return;
+  editorHold = null;
+  const shown = serializeEditor(editor), want = entryContentAsHtml(currentEntry);
+  if (shown !== want && !sameBlocks(splitBlocks(shown), splitBlocks(want))) {
+    const step = { base: shown, incoming: want };
+    if (composingIn === editor) editorHold = { body: step };
+    else {
+      rtePatchBody(editor, want);
+      rteHist.undo.concat(rteHist.redo).forEach(x => { x.steps = (x.steps || []).concat(step); });
+      updateCharCount();
+    }
+  }
+  const ti = document.getElementById('editorTitle'), title = currentEntry.title || '';
+  if (ti && ti.value !== title) {
+    if (composingIn === ti) editorHold = Object.assign(editorHold || {}, { title: { base: ti.value, incoming: title } });
+    else {
+      // 打っている位置を保つ（前にほかの題名が付いたら、その分だけうしろへ）
+      const at = ti.selectionStart, shift = title.endsWith(ti.value) ? title.length - ti.value.length : 0;
+      ti.value = title;
+      if (document.activeElement === ti) ti.setSelectionRange(at + shift, at + shift);
+    }
+  }
+  const di = document.getElementById('editorDate');
+  if (di && !dateTyping && di.value !== currentEntry.date) { di.value = currentEntry.date; selectedDate = currentEntry.date; }
+  const td = document.getElementById('tagsDisplay');
+  if (td && td.dataset.tags !== JSON.stringify(currentEntry.tags || [])) renderTags();
+  if (!isDirty) { lastSavedAt = currentEntry.updatedAt ? new Date(currentEntry.updatedAt).toLocaleTimeString('ja-JP') : null; updateSaveStatus(); }
+}
+/** 画面の本文を html に合わせる。同じ段落の要素はそのまま残し、違うところだけを入れ替える */
+function rtePatchBody(editor, html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = sanitizeHtml(html);
+  editor.normalize();
+  const r = document.activeElement === editor ? rteGetRange() : null;
+  const LINE = 'li,div,p,h1,h2,h3,h4,h5,h6,td,th';
+  const caret = r ? { node: r.startContainer, offset: r.startOffset } : null;
+  const line = r && rteClosestMatch(editor, r.startContainer, el => el.matches(LINE)), text = line ? line.textContent : '';
+  const at = line ? rteOffset(line, r.startContainer, r.startOffset) : 0;
+  rtePatchNodes(editor, tpl.content, caret);
+  if (caret && !editor.contains(caret.node) && text.trim()) {
+    // 箇条書きが2つに分かれたときなど、打っていた行そのものが別の箱に入って残っていれば、そこへ
+    const same = Array.from(editor.querySelectorAll(LINE)).find(el => el.textContent === text);
+    if (same) Object.assign(caret, { to: same, at, end: at >= text.length });
+  }
+  if (caret && caret.to) {
+    // カーソルのあった段落ごと入れ替わった。同じ書き出しの段落の同じ位置（終わりにいたなら終わり）へ
+    const nr = document.createRange(), to = caret.to;
+    nr.selectNodeContents(to);
+    nr.collapse(false);
+    if (!caret.end) {
+      const f = to.nodeType === 3 ? { node: to, offset: Math.min(caret.at, to.nodeValue.length) } : rteFindOffset(to, caret.at);
+      nr.setStart(f.node, f.offset); nr.collapse(true);
+    }
+    rteSetSelection(nr);
+  }
+  hydrateImages(editor);
+  hydrateFiles(editor);
+}
+function rtePatchNodes(live, target, caret) {
+  const key = n => n.nodeType === 3 ? n.nodeValue.replace(/\u200B/g, '') : n.nodeType === 1 ? sanitizeHtml(serializeEditor({ innerHTML: n.outerHTML })) : '';
+  const tok = n => { const k = key(n); return { k, n: 1 + Math.min(40, k.length) }; };
+  const isBox = n => n.nodeType === 1 && /^(UL|OL|BLOCKQUOTE)$/.test(n.tagName);
+  const gap = (from, to, before) => {
+    // 同じ種類の箇条書き・引用なら、箱は残して中の項目だけを直す
+    const xi = from.findIndex(x => isBox(x) && to.some(y => isBox(y) && y.cloneNode(false).isEqualNode(x.cloneNode(false))));
+    if (xi >= 0) {
+      const x = from[xi], yi = to.findIndex(y => isBox(y) && y.cloneNode(false).isEqualNode(x.cloneNode(false)));
+      gap(from.slice(0, xi), to.slice(0, yi), x);
+      rtePatchNodes(x, to[yi], caret);
+      gap(from.slice(xi + 1), to.slice(yi + 1), before);
+      return;
+    }
+    to.forEach(y => live.insertBefore(y, before));
+    from.forEach(x => {
+      if (caret && caret.node !== live && x.contains(caret.node) && to.length) {
+        const text = x.textContent || '', at = x.nodeType === 1 ? rteOffset(x, caret.node, caret.offset) : caret.offset;
+        const cand = to.filter(y => !/^(BR|HR|IMG)$/.test(y.nodeName));
+        const next = cand.find(y => text.trim() && (y.textContent || '').startsWith(text.slice(0, at)));
+        Object.assign(caret, { to: next || cand[cand.length - 1] || null, at, end: !next || at >= text.length });
+      }
+      x.remove();
+    });
+  };
+  const a = Array.from(live.childNodes), b = Array.from(target.childNodes);
+  let i = 0, j = 0;
+  lcsPairs(a.map(tok), b.map(tok)).concat([[a.length, b.length]]).forEach(([pi, pj]) => {
+    gap(a.slice(i, pi), b.slice(j, pj), a[pi] || null);
+    i = pi + 1; j = pj + 1;
+  });
 }
 
 window.addEventListener('beforeunload', (e) => {
@@ -1478,6 +1597,7 @@ window.addEventListener('beforeunload', (e) => {
                 return 'corrupt';
             }
             entries = parsed;
+            tabSeen = seenOf(entries);
             encEnabled = false;
             if (migrateContentFormat()) { await saveEntriesToStorage(); }
             return 'ok';
@@ -1508,12 +1628,16 @@ window.addEventListener('beforeunload', (e) => {
                 if (encEnabled) { setStorageConflict(); return false; }   // 相手が暗号化を解除した
                 list = parsed;
             }
-            // 相手の分を混ぜる（新しい方が勝つ・削除は墓標で。Drive同期と同じ規則）
+            // 相手の分を混ぜる（変わった方を残す・どちらも変わっていたら両方の文を残す・削除は墓標で。Drive同期と同じ規則）
+            list = list.filter(e => e && typeof e === 'object');
             const tombs = applyRestored(entries, loadTombstones());
-            const r = mergeEntriesByUpdatedAt(entries, list.filter(e => e && typeof e === 'object'), tombs);
+            const now = seenOf(list);
+            const r = mergeEntriesByUpdatedAt(entries, list, tombs, tabSeen);
             entries = dedupeEntriesByDate(r.merged).entries;
             lastStoredRaw = raw;
+            tabSeen = now;
             rebindCurrentEntryAfterMerge();
+            tellMixed(r.mixed, '別の画面');
             return true;
         }
         function setStorageConflict() {
@@ -1532,8 +1656,7 @@ window.addEventListener('beforeunload', (e) => {
             const before = JSON.stringify(entries);
             if (!(await absorbOtherTab())) return;
             if (JSON.stringify(entries) === before) return;
-            updateStats(); renderCalendar(); renderEntriesList();
-            if (currentEntry && !isDirty) renderEditor();   // 打っている最中は本文を描き直さない
+            updateStats(); renderCalendar(); renderEntriesList();   // 開いている日記の画面は absorbOtherTab が合わせている
         }
         window.addEventListener('storage', (e) => {
             if (e.key === 'diaryEntries' || e.key === null) { onOtherTabSaved().catch(err => console.warn('[diary] 別のタブの取り込み', err)); return; }
@@ -1541,6 +1664,7 @@ window.addEventListener('beforeunload', (e) => {
             if (e.key === AUTO_SHARED_KEY) {
                 const was = autoSyncDriveEnabled;
                 autoSyncDriveEnabled = readDriveAuto();
+                driveAutoChanged();
                 const cb = document.getElementById('autoSyncDrive'); if (cb) cb.checked = autoSyncDriveEnabled;
                 paintDriveChip();
                 if (autoSyncDriveEnabled && !was) driveSyncOnOpen({ force: true });
@@ -1565,6 +1689,7 @@ window.addEventListener('beforeunload', (e) => {
             // 別のタブが書いた分を先に取り込む（取り込まずに書くと、相手の日記を消してしまう）
             if (!(await absorbOtherTab())) return false;
             let toStore;
+            const now = seenOf(entries);
             try {
                 const plain = JSON.stringify(entries);
                 if (encEnabled && cryptoKey && encMeta) {
@@ -1583,6 +1708,7 @@ window.addEventListener('beforeunload', (e) => {
                 if (localStorage.getItem('diaryEntries') !== lastStoredRaw && _retry < 3) return saveEntriesToStorage(_retry + 1);
                 localStorage.setItem('diaryEntries', toStore);
                 lastStoredRaw = toStore;
+                tabSeen = now;
             } catch (err) {
                 console.error('保存に失敗:', err);
                 const quota = err && (err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014);
@@ -1601,7 +1727,8 @@ window.addEventListener('beforeunload', (e) => {
             const month = now.getMonth();
             const year = now.getFullYear();
             const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-            const totalChars = entries.reduce((sum, e) => sum + (e.content || '').length, 0);
+            // 本文は HTML なので、長さをそのまま足すと目に見えない書式まで数えてしまう（v55）
+            const totalChars = entries.reduce((sum, e) => sum + entryCharCount(e), 0);
             const thisMonthEntries = entries.filter(e => {
                 const d = new Date(e.date + 'T00:00:00');
                 return d.getMonth() === month && d.getFullYear() === year;
@@ -1701,6 +1828,10 @@ window.addEventListener('beforeunload', (e) => {
         function renderEntriesList() {
             const list = document.getElementById('entriesList');
             if (!list) return;
+            // どの日記からも無くなったタグで絞り込んだままにしない。タグの欄ごと消えると、
+            // 「解除」も押せず一覧が空のまま戻せなくなっていた（v55）
+            const counts = tagCounts();
+            currentFilters.tags = currentFilters.tags.filter(t => counts.has(t));
             const filtered = getFilteredEntries();
             const sorted = filtered.sort((a, b) => new Date(b.date) - new Date(a.date));
             list.innerHTML = '';
@@ -1757,7 +1888,7 @@ window.addEventListener('beforeunload', (e) => {
             const src = entry.content || '';
             const hit = entryTextCache.get(entry.id);
             if (hit && hit.src === src) return hit.text;
-            let text;
+            let text, cards = 0;
             if (entry.contentFormat === 'plain') {
                 text = src;
             } else {
@@ -1765,13 +1896,16 @@ window.addEventListener('beforeunload', (e) => {
                 const tpl = document.createElement('template');
                 tpl.innerHTML = src;
                 text = tpl.content.textContent || '';
+                tpl.content.querySelectorAll('.dy-file').forEach(c => { cards += c.textContent.length; });
             }
             text = text.replace(/\u200B/g, '');
             // 削除やマージで消えた日記の分がたまり続けないよう、実データより増えたら作り直す
             if (entryTextCache.size > entries.length + 32) entryTextCache.clear();
-            entryTextCache.set(entry.id, { src, text });
+            entryTextCache.set(entry.id, { src, text, chars: text.replace(/\n/g, '').length - cards });
             return text;
         }
+        /** 本文の文字数（書式・改行・ファイルのカードの名前は数えない） */
+        function entryCharCount(entry) { entryPlainText(entry); return entryTextCache.get(entry.id).chars; }
 
         function getFilteredEntries() {
             return entries.filter(entry => {
@@ -1786,10 +1920,11 @@ window.addEventListener('beforeunload', (e) => {
         }
 
         function filterEntries() {
-            currentFilters.searchText = document.getElementById('searchInput').value;
+            // 前後の空白は見ない（変換のあとに入った空白だけで0件になっていた。v55）
+            currentFilters.searchText = document.getElementById('searchInput').value.trim();
             // カレンダー表示のまま検索しても結果が見えないので、タグと同じくリストへ切り替える
             // （検索欄はリストの上に来るので、打っている欄はそのまま見えている）
-            if (currentFilters.searchText.trim() && currentView !== 'list') switchView('list');
+            if (currentFilters.searchText && currentView !== 'list') switchView('list');
             renderEntriesList();
         }
 
@@ -1937,6 +2072,7 @@ function renderEditor() {
   // 早期returnの後ろに置いていたため、日記を消した／ロックしたときに
   // URLが回収されずメモリに残り続けていた
   revokeLiveImgUrls();
+  dateTyping = false; editorHold = null; composingIn = null;   // 描き直すので、打っている途中の控えは要らない
 
   if (appLocked) {
     section.innerHTML = `<div class="empty-state"><div class="empty-state-icon">🔒</div><p>日記は暗号化されています。続けるにはロックを解除してください。</p><button class="btn btn-primary" type="button" onclick="openUnlockModal()" style="margin-top: var(--space-12);">ロックを解除</button></div>`;
@@ -2035,19 +2171,41 @@ function renderEditor() {
   dateInput.value = currentEntry.date || '';
 
   titleInput.addEventListener('input', () => {
-    currentEntry.title = titleInput.value;
+    const h = editorHold && editorHold.title;
+    // 変換中に題名が届いていたら、その中の、いま打っているところだけを替える（showMergedInEditor）
+    currentEntry.title = !h ? titleInput.value
+      : h.base && h.incoming.includes(h.base) ? h.incoming.replace(h.base, () => titleInput.value)
+      : mergeTitle(h.incoming, titleInput.value, h.base);
     markDirty();
     scheduleAutoSave();
   });
 
-  dateInput.addEventListener('change', async () => {
+  // キーボードで打っているあいだは、1文字ごとに「変わった」と届く（15日と打つ途中の1日・西暦0002年など）。
+  // そのたびに日記を移すと、途中の日付にもう日記があるだけで断られ、最後まで打てなかった。
+  // 打ち終わって（欄を離れる・Enter）から移す。カレンダーから選んだときは、これまでどおりすぐ移す（v55）
+  dateInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { if (dateTyping) applyDate(); return; }
+    if (ev.key !== 'Tab' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) dateTyping = true;
+  });
+  dateInput.addEventListener('blur', () => { if (dateTyping) applyDate(); });
+  dateInput.addEventListener('change', () => { if (!dateTyping) applyDate(); });
+  const applyDate = async () => {
+    dateTyping = false;
+    if (!currentEntry) return;
     const newDate = dateInput.value;
+    if (newDate === currentEntry.date) return;
     if (!newDate) { dateInput.value = currentEntry.date; return; }
+    if (!/^(19|20|21)\d\d-/.test(newDate)) {
+      showToast('日付の年を確かめてください。日付は元のままにしました', 'error');
+      dateInput.value = currentEntry.date;
+      return;
+    }
+    const id = currentEntry.id;
     if (newDate !== currentEntry.date) {
       // 1日1件。別のタブで書いた分も取り込んでから確かめる（見ずに移すと、保存のときに
       // 同じ日の2件が1件にまとめられてしまう）。移せないときは日付を元に戻し、どちらの日記も触らない
       if (!(await absorbOtherTab())) { if (currentEntry) dateInput.value = currentEntry.date; return; }
-      if (!currentEntry) return;
+      if (!currentEntry || currentEntry.id !== id) return;
       const clash = entries.find(e => e.id !== currentEntry.id && e.date === newDate);
       if (clash) {
         showToast(`${monthDayLabel(newDate)}には、もう日記があります（1日1件）。日付は元のままにしました。その日の日記はカレンダーから開けます`, 'error');
@@ -2061,7 +2219,7 @@ function renderEditor() {
     await saveEntry(true);
     renderCalendar();
     renderEntriesList();
-  });
+  };
 
   const editor = document.getElementById('contentEditor');
 
@@ -2164,7 +2322,7 @@ function renderEditor() {
     if (ev && ev.inputType === 'insertParagraph') rteFixNewTodoItem(editor);
     if (editor.querySelector('a.gcard')) decorateGcards(editor);
     // 折りたたみ用のゼロ幅スペースは保存対象から除外
-    currentEntry.content = serializeEditor(editor);
+    currentEntry.content = editorContentNow(editor);
     currentEntry.contentFormat = 'html';
     updateCharCount();
     markDirty();
@@ -2203,7 +2361,7 @@ function renderEditor() {
       const wantImage = files.length > 0 && (!html || /<img\b/i.test(html));
       const pasted = html ? sanitizeHtml(html, { paste: true })
                    : (plain ? escapeHtml(plain).replace(/\n/g, '<br>') : '');
-      if (pasted) { record(); insertHtmlAtCursor(pasted); hydrateFiles(editor); }
+      if (pasted) { record(); insertHtmlAtCursor(pasted); hydrateImages(editor); hydrateFiles(editor); }
       if (wantImage) {
         // 一緒に貼った文字はここで確定させる。画像が1枚も取り込めなかった場合、
         // insertImageFiles は本文を保存しないので、文字だけ未保存で残ってしまう
@@ -2245,10 +2403,11 @@ function renderEditor() {
         record();
         // Word・Excel・Googleドキュメント・Webページの HTML も、決まった書式だけ残して入れる
         insertHtmlAtCursor(sanitizeHtml(html, { paste: true }));
+        hydrateImages(editor);   // 日記からコピーした写真も、ここで中身を出す（開き直すまで見えなかった。v55）
         hydrateFiles(editor);
       }
     }
-    currentEntry.content = serializeEditor(editor);
+    currentEntry.content = editorContentNow(editor);
     currentEntry.contentFormat = 'html';
     updateCharCount();
     markDirty();
@@ -2299,6 +2458,7 @@ function renderEditor() {
   isDirty = false;
   lastSavedAt = currentEntry.updatedAt ? new Date(currentEntry.updatedAt).toLocaleTimeString('ja-JP') : null;
   updateSaveStatus();
+  noteOpenDoc();   // 打ち始める前の中身を覚えておく（ほかの端末の分と混ぜるときの元。v55）
 }
 
 
@@ -2451,8 +2611,17 @@ function renderEditor() {
             const sec = document.getElementById('editorSection');
             if (!(sec && e.relatedTarget && sec.contains(e.relatedTarget))) document.body.classList.remove('writing');
         });
-        // 日付が変わってから戻ってきたときも、ボタンの日付を今日にする
-        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') updateWriteTodayLabel(); });
+        // 日付が変わったら（開いたまま0時を過ぎた・翌日に戻ってきた）、ボタンの日付とカレンダーの「今日」の印を
+        // 今日にする。以前はボタンだけが変わり、カレンダーは昨日に印が付いたままだった（v55）
+        let shownToday = localDateStr();
+        function followToday() {
+            if (localDateStr() === shownToday) return;
+            shownToday = localDateStr();
+            updateWriteTodayLabel();
+            updateStats();
+            renderCalendar();
+        }
+        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') followToday(); });
 
        /** 保存できた画像は「未保存」の札を外す。付けっぱなしだと、
         *  差し替えて使わなくなった画像がいつまでも掃除されない。 */
@@ -2465,7 +2634,7 @@ function renderEditor() {
   if (!quiet) driveAskOnGesture();
 
   const gen = editGen;
-  currentEntry.updatedAt = new Date().toISOString();
+  currentEntry.updatedAt = stampAfter(currentEntry);
   const ok = await saveEntriesToStorage();   // localStorageへ保存（失敗時は false）
 
   if (!ok) {
@@ -2509,7 +2678,8 @@ function renderEditor() {
             //   黙って書けず（日記は保存できる）、次の同期で消した日記が戻っていた。
             //   書き終えるまでは tombsPending に置く（その間に別のタブ・Driveの分を取り込んでも
             //   消した日記を生き返らせない。書けなくても Drive へは墓標が届く）
-            const tomb = { id: removed.id, at: Date.now() };
+            // （時計の進んだ端末で書いた日記でも消せるよう、日記の時刻より前にはしない。v55）
+            const tomb = { id: removed.id, at: Math.max(Date.now(), entryTime(removed)) };
             tombsPending.push(tomb);
             const ok = await saveEntriesToStorage();
             if (!ok) {
@@ -2543,6 +2713,7 @@ function renderEditor() {
             tagsDisplay.innerHTML = '';
             if (!currentEntry) return;
             const tags = currentEntry.tags || [];
+            tagsDisplay.dataset.tags = JSON.stringify(tags);
             if (tags.length === 0) { tagsDisplay.innerHTML = '<div style="font-size: 12px; color: var(--color-text-secondary); font-style: italic;">タグなし</div>'; return; }
             tags.forEach((tag, index) => {
                 const tagEl = document.createElement('div');
@@ -3114,7 +3285,7 @@ function renderEditor() {
         function syncEditorContent() {
             const editor = document.getElementById('contentEditor');
             if (!editor || !currentEntry) return;
-            currentEntry.content = serializeEditor(editor);
+            currentEntry.content = editorContentNow(editor);
             currentEntry.contentFormat = 'html';
             updateCharCount();
             markDirty();
@@ -3762,7 +3933,9 @@ function rteRecord(editor, kind) {
   rteUpdateUndoButtons();
 }
 function rteApplySnap(editor, snap) {
-  editor.innerHTML = snap.html;
+  // 控えたあとに、ほかの端末・別のタブの分が画面に入っていたら、それを残したまま戻す
+  // （そのまま戻すと、届いた文まで「消した」ことになり、保存で本当に消える。v55）
+  editor.innerHTML = (snap.steps || []).reduce((h, x) => mergeHtml3(serializeEditor({ innerHTML: h }), x.incoming, x.base), snap.html);
   if (snap.s != null) {
     try { editor.focus({ preventScroll: true }); } catch (e) {}
     rteSetSelectionByOffsets(editor, snap.s, snap.e);
@@ -3957,7 +4130,17 @@ function rteListKind(list) {
   if (!list || !/^(UL|OL)$/.test(list.tagName)) return '';
   return list.tagName === 'OL' ? 'ol' : list.classList.contains('todo') ? 'todo' : 'ul';
 }
-/** kind: 'ul' 箇条書き / 'ol' 番号付き / 'todo' チェックボックス。同じ種類の中で押すと外す */
+/** 選んだ行を、続いているところごとに分ける（最初の行と同じ箱の中の行だけ）。
+ *  あいだに表や別の箇条書きがあるのに1つにまとめると、うしろの行が表の前へ動き、順番が変わっていた（v55） */
+function rteLineRuns(lines) {
+  const runs = [];
+  lines.filter(l => l.parentNode === lines[0].parentNode).forEach(l => {
+    const run = runs[runs.length - 1];
+    if (run && run[run.length - 1].nextSibling === l) run.push(l); else runs.push([l]);
+  });
+  return runs;
+}
+/** kind: 'ul' 箇条書き / 'ol' 番号付き / 'todo' チェックボックス。同じ種類の中で押すと、その項目を外す */
 function rteToggleList(kind) {
   const editor = rteEditor();
   if (!editor) return;
@@ -3969,7 +4152,22 @@ function rteToggleList(kind) {
   if (li && rteListKind(li.parentNode)) {
     const list = li.parentNode;
     if (rteListKind(list) === kind) {
-      rteUnwrapBlock(editor, li, 'ul');
+      // カーソルのある（選んだ）項目だけを外す。以前は箇条書き全体がふつうの行になり、
+      // ほかの項目の「済み」の印まで消えていた（v55）
+      const kids = Array.from(list.children);
+      const picked = [li].concat(rteTextNodes(editor, range).map(t => kids.find(k => k.contains(t))).filter(Boolean)).map(k => kids.indexOf(k));
+      const from = Math.min(...picked), to = Math.max(...picked), after = list.nextSibling;
+      kids.slice(from, to + 1).forEach(item => {
+        const div = editor.ownerDocument.createElement('div');
+        while (item.firstChild) div.appendChild(item.firstChild);
+        if (!div.firstChild) div.appendChild(editor.ownerDocument.createElement('br'));
+        list.parentNode.insertBefore(div, after);
+        restore.map.set(item, div);
+        item.remove();
+      });
+      const rest = kids.slice(to + 1);
+      if (rest.length) { const tail = list.cloneNode(false); rest.forEach(k => tail.appendChild(k)); list.parentNode.insertBefore(tail, after); }
+      if (!list.children.length) list.remove();
     } else {
       // 種類だけ替える（中身はそのまま）
       const nl = editor.ownerDocument.createElement(kind === 'ol' ? 'ol' : 'ul');
@@ -3980,20 +4178,20 @@ function rteToggleList(kind) {
       if (kind !== 'todo') Array.from(nl.children).forEach(x => x.removeAttribute('data-done'));
     }
   } else {
-    let lines = rteLinesInRange(editor, range);
-    if (!lines.length) return;
-    const parent = lines[0].parentNode;
-    lines = lines.filter(l => l.parentNode === parent);
-    const list = editor.ownerDocument.createElement(kind === 'ol' ? 'ol' : 'ul');
-    if (kind === 'todo') list.className = 'todo';
-    parent.insertBefore(list, lines[0]);
-    lines.forEach(l => {
-      const item = editor.ownerDocument.createElement('li');
-      // 見出しの行は見出しのまま項目に入れる。ふつうの行は中身だけ
-      if (/^H[1-6]$/.test(l.tagName)) item.appendChild(l);
-      else { while (l.firstChild) item.appendChild(l.firstChild); restore.map.set(l, item); l.remove(); }
-      if (!item.firstChild) item.appendChild(editor.ownerDocument.createElement('br'));
-      list.appendChild(item);
+    const runs = rteLineRuns(rteLinesInRange(editor, range));
+    if (!runs.length) return;
+    runs.forEach(lines => {
+      const list = editor.ownerDocument.createElement(kind === 'ol' ? 'ol' : 'ul');
+      if (kind === 'todo') list.className = 'todo';
+      lines[0].parentNode.insertBefore(list, lines[0]);
+      lines.forEach(l => {
+        const item = editor.ownerDocument.createElement('li');
+        // 見出しの行は見出しのまま項目に入れる。ふつうの行は中身だけ
+        if (/^H[1-6]$/.test(l.tagName)) item.appendChild(l);
+        else { while (l.firstChild) item.appendChild(l.firstChild); restore.map.set(l, item); l.remove(); }
+        if (!item.firstChild) item.appendChild(editor.ownerDocument.createElement('br'));
+        list.appendChild(item);
+      });
     });
   }
   rteNormalize(editor);
@@ -4012,13 +4210,13 @@ function rteToggleQuote() {
   if (bq) {
     rteUnwrapBlock(editor, bq, 'blockquote');
   } else {
-    let lines = rteLinesInRange(editor, range);
-    if (!lines.length) return;
-    const parent = lines[0].parentNode;
-    lines = lines.filter(l => l.parentNode === parent);
-    const q = editor.ownerDocument.createElement('blockquote');
-    parent.insertBefore(q, lines[0]);
-    lines.forEach(l => q.appendChild(l));
+    const runs = rteLineRuns(rteLinesInRange(editor, range));
+    if (!runs.length) return;
+    runs.forEach(lines => {
+      const q = editor.ownerDocument.createElement('blockquote');
+      lines[0].parentNode.insertBefore(q, lines[0]);
+      lines.forEach(l => q.appendChild(l));
+    });
   }
   rteNormalize(editor);
   restore();
@@ -4717,7 +4915,7 @@ function openLinkMenu(a, openEditor) {
             else markBackupDone();
         }
         async function exportMarkdown() {
-            if (appLocked) { openUnlockModal(); return; }
+            if (appLocked) { pendingMarkdown = true; openUnlockModal(); return; }
             if (!confirmPlainExport('Markdown')) return;
             const p = await buildExportPayload('md');
             downloadFile(p.text, p.filename, p.mime);
@@ -4886,7 +5084,7 @@ function openLinkMenu(a, openEditor) {
                     // 戻す前から墓標があった＝「消した日記を戻す」もの。Driveや他の端末にも
                     // 同じ墓標が残っているので、戻した時刻に書いたことにして、その墓標に負けないようにする
                     const tombedIds = new Set(mergeTombs(loadTombstones(), Array.isArray(data.deleted) ? data.deleted : []).map(t => String(t.id)));
-                    const restoreAt = Date.now(), restoredIds = [];
+                    const restoreAt = Date.now(), restoredIds = [], restoredAt = {};
                     data.entries.forEach(entry => {
                         if (!entry || typeof entry !== 'object' || !entry.id) return;
                         fileIds.add(String(entry.id));
@@ -4894,6 +5092,7 @@ function openLinkMenu(a, openEditor) {
                             const ne = normalizeImportedEntry(entry);
                             if (tombedIds.has(ne.id)) ne.updatedAt = new Date(restoreAt).toISOString();
                             entries.push(ne);
+                            restoredAt[ne.id] = entryTime(ne);
                             existingIds.add(ne.id);
                             restoredIds.push(ne.id);
                             imported++;
@@ -4926,6 +5125,8 @@ function openLinkMenu(a, openEditor) {
                     // 戻した日記を覚えておく。Driveにだけ残っている（この端末がまだ知らない）墓標にも、
                     // 次の同期で負けないようにするため（applyRestored）
                     if (restoredIds.length) addRestored(restoredIds, restoreAt);
+                    // 戻しただけで、手元で直してはいない。次の同期で Drive の新しい版と「両方が変わった」ことにして混ぜない（v55）
+                    if (restoredIds.length) saveDriveSeen({ at: Object.assign(loadDriveSeen() || { '*': firstSeenUntil() }, restoredAt), docs: new Map() });
                     driveAutoPush();
                     showToast(`インポート完了: ${imported}件` + (d.merged ? `（同じ日付${d.merged}件を統合）` : ''), 'success');
                     // 黙って欠けさせない。容量不足などで戻せなかった画像は必ず伝える
@@ -5120,8 +5321,8 @@ function openLinkMenu(a, openEditor) {
         function closeModal(modalId) {
             const modal = document.getElementById(modalId);
             if (!modal) return;
-            // 解除をやめたら、「今日を書く」の続きもやめる
-            if (modalId === 'unlockModal' && appLocked) pendingWriteDate = null;
+            // 解除をやめたら、「今日を書く」や Markdown の書き出しの続きもやめる
+            if (modalId === 'unlockModal' && appLocked) { pendingWriteDate = null; pendingMarkdown = false; }
             modal.classList.remove('active');
             if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
                 lastFocusedBeforeModal.focus({ preventScroll: true });
@@ -5182,6 +5383,7 @@ function openLinkMenu(a, openEditor) {
                     return;
                 }
                 entries = arr;
+                tabSeen = seenOf(entries);
                 cryptoKey = key;
                 encEnabled = true;
                 encMeta = { salt: blob.salt, iter };
@@ -5200,6 +5402,7 @@ function openLinkMenu(a, openEditor) {
                 showToast('ロックを解除しました', 'success');
                 // ロック中に「今日を書く」を押していたら、続けてその日を開く
                 if (pendingWriteDate) { const d = pendingWriteDate; pendingWriteDate = null; writeOnDate(d); }
+                if (pendingMarkdown) { pendingMarkdown = false; exportMarkdown().catch(e => console.warn('[diary] Markdown', e)); }
                 // パスフレーズの変更の途中で止まっていたら、画像の書き直しの続きをする
                 resumeImgRekey().catch(e => console.warn('[diary] 画像の包み直し', e));
                 // Drive が他の端末の salt で暗号化されていても、同じパスフレーズなら聞き直さずに開けるよう、
@@ -5925,15 +6128,263 @@ function entryTime(e) {
   return (e && new Date(e.updatedAt || e.createdAt || 0).getTime()) || 0;
 }
 
-function mergeEntriesByUpdatedAt(localEntries, incomingEntries, tombs) {
+/** 直した時刻。時計の遅れた端末でも、元にした版より必ず新しくする（v55）。
+ *  古い時刻のままだと、ほかの端末からは「古い版」に見えて、直した文が取り込まれない。
+ *  進める幅は揃えない（遅れた端末が2台あっても、別々に直した版が同じ時刻＝同じ版に見えないように） */
+function stampAfter(...es) {
+  const now = Date.now(), prev = Math.max(...es.map(entryTime));
+  return new Date(now > prev ? now : prev + 1 + Math.floor(Math.random() * 1000)).toISOString();
+}
+
+/* ── 同じ日の日記を2か所で書いたとき（v55）────────────────────────
+   以前は日記1件を丸ごと「新しい方が勝ち」で選んでいたので、昼にPCで書き足し、そのあと（PCの分を
+   まだ受け取っていない）スマホでも書き足すと、PCの文が黙って消えていた。
+   いまは「最後にそろったときの時刻」（seen）を日記ごとに覚えておき、手元と相手のどちらが変わったかを見る。
+     ・片方だけが変わった → 変わった方をそのまま使う（消した文は消えたまま）
+     ・どちらも変わった   → 段落ごとに突き合わせ、同じ段落は1つに、それぞれが書いた段落は両方残す
+   比べるのは「同じ時刻か」だけで、どちらが後かは見ない（端末の時計はずれていることがある）。
+   覚えるのは id と時刻だけ（diary:gd:base）。暗号化していても、読める文は外に書かない。
+   そろったときの中身は、開いている日記の分だけをメモリに持つ（docs）。あれば「片方が直した・消した段落」も
+   見分けられる。無ければ（開き直したあとなど）、両方にある段落を残す側に倒す。 */
+const DRIVE_SEEN_KEY = 'diary:gd:base';   // { 日記のid: Drive とそろったときの時刻, '*': この時刻までの版は手元で直していない }
+const driveDocs = new Map();
+function docOf(e) { return { at: entryTime(e), title: e.title || '', date: e.date, tags: (e.tags || []).slice(), html: entryContentAsHtml(e) }; }
+function seenOf(list) {
+  const at = {}, docs = new Map();
+  (list || []).forEach(e => {
+    if (!e || !e.id) return;
+    at[e.id] = entryTime(e);
+    if (currentEntry && (e.id === currentEntry.id || e.date === currentEntry.date)) docs.set(e.id, docOf(e));
+  });
+  return { at, docs };
+}
+function loadDriveSeen() {
+  try { const o = JSON.parse(localStorage.getItem(DRIVE_SEEN_KEY) || 'null'); return (o && typeof o === 'object' && !Array.isArray(o)) ? o : null; }
+  catch (e) { return null; }
+}
+/** Drive とそろった版を覚える（手元に保存できてから・送り終えてから呼ぶ） */
+function saveDriveSeen(seen) {
+  try { localStorage.setItem(DRIVE_SEEN_KEY, JSON.stringify(seen.at)); } catch (e) { console.warn('[diary] 同期の控えを書けません', e); }
+  seen.docs.forEach((d, id) => driveDocs.set(id, d));
+}
+/** 開いた日記の、打ち始める前の中身を覚える（そろった版のままのときだけ） */
+function noteOpenDoc() {
+  const d = docOf(currentEntry), id = currentEntry.id, at = loadDriveSeen();
+  if (tabSeen.at[id] === d.at) tabSeen.docs.set(id, d);
+  if (at && at[id] === d.at) driveDocs.set(id, d);
+}
+/** 控えがまだ無い端末（v54 から更新したばかり）で、手元を直していないと言える時刻。送っていない変更が無ければ「いままで全部」。
+ *  あれば、最後に同期した時刻と、その変更の時刻の少し前の、早い方まで */
+function firstSeenUntil() {
+  const last = driveLastAt(), p = drivePendingAt();
+  return !last ? 0 : p ? Math.min(last, p - 5000) : Date.now();
+}
+/** Drive の分（incoming）と混ぜるときの元。別の置き場につながったときは、覚えのある版が1つも無ければ控えを使わない */
+async function driveSeenFor(D, tok, ff, incoming) {
+  const at = loadDriveSeen();
+  if (at) {
+    const other = ff.foreign && !incoming.some(e => at[e.id] === entryTime(e));
+    return { at: other ? {} : at, docs: driveDocs, until: Number(at['*']) || 0 };
+  }
+  const seen = { at: {}, docs: driveDocs, until: ff.foreign ? 0 : firstSeenUntil(), remoteUntil: 0 };
+  if (ff.id && !ff.foreign && drivePendingAt() && driveLastAt()) {
+    // 最後の同期のあと、だれも Drive に書いていなければ、相手は変わっていない（こちらで消した文を戻さない）
+    try {
+      const m = await D.meta(tok, ff.id, 'id,modifiedTime'), t = Date.parse((m && m.modifiedTime) || '');
+      if (t && t <= driveLastAt()) seen.remoteUntil = driveLastAt();
+    } catch (e) { console.warn('[diary] Drive の更新時刻を確かめられません', e); }
+  }
+  return seen;
+}
+/** 'local' 手元を使う / 'remote' 相手を使う / 'both' どちらも変わった。typing: いま打っていて、まだ時刻に出ていない */
+function changedSide(l, r, seen, typing) {
+  const lt = entryTime(l), rt = entryTime(r), newer = rt > lt ? 'remote' : 'local';
+  if (lt === rt) return 'local';
+  if (!seen) return newer;
+  const base = seen.at[l.id];
+  if (base === undefined) {   // そろったことがあるか分からない
+    if (!typing && lt <= (seen.until || 0)) return newer;
+    return rt <= (seen.remoteUntil || 0) ? 'local' : 'both';
+  }
+  if (rt === base) return 'local';
+  // 手元は変わっていないのに相手の方が古い: 2台がほぼ同時に送り、あとの方が先の分を見ないまま書いた。混ぜて戻す
+  return (!typing && lt === base && newer === 'remote') ? 'remote' : 'both';
+}
+
+/* 本文を段落（行・箇条書きの項目・表など）に分ける。
+   { h: HTML, k: 見比べる中身（文字と写真・ファイル・リンク）, t: 文字, m: 写真など, w: 囲み（<ul> など）, n: 重み, loose: div などに入っていない行 } */
+function splitBlocks(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = sanitizeHtml(html);
+  const out = [];
+  const add = (nodes, w, loose) => {
+    const box = document.createElement('template').content;
+    nodes.forEach(n => box.appendChild(n.cloneNode(true)));
+    const el = box.firstElementChild, h = Array.from(box.childNodes, n => n.nodeType === 3 ? escapeHtml(n.nodeValue) : n.outerHTML || '').join('');
+    const m = Array.from(box.querySelectorAll('[data-did],[data-fid],a[href]'), x => x.getAttribute('data-did') || x.getAttribute('data-fid') || x.getAttribute('href'));
+    box.querySelectorAll('br').forEach(b => b.replaceWith('\n'));
+    box.querySelectorAll('td,th,li,div,p').forEach(b => b.append('\n'));
+    const t = box.textContent.replace(/[\s\u00a0\u200B]+/g, ' ').trim();
+    const mark = !loose && el && /^(HR|TABLE)$/.test(el.tagName) ? el.tagName + ':' : '';
+    out.push({ h: loose && !t && !m.length ? '' : h, k: mark + t + (m.length ? '\n' + m.join('\n') : ''), t, m, w, n: t || m.length ? 10 + Math.min(40, t.length) : 1, loose: !!loose });
+  };
+  const walk = (parent, w) => {
+    let run = [];
+    const flush = () => { if (run.length) add(run, w, true); run = []; };
+    Array.from(parent.childNodes).forEach(n => {
+      const tag = n.nodeType === 1 ? n.tagName : '';
+      if (n.nodeType === 3 || /^(A|B|STRONG|I|EM|U|S|SPAN|MARK|IMG|CODE|SUB|SUP|SMALL|FONT|DEL|INS|LABEL)$/.test(tag)) { if (tag || run.length || n.nodeValue.trim()) run.push(n); return; }
+      if (tag === 'BR') { add(run, w, true); run = []; return; }
+      if (n.nodeType !== 1) return;
+      flush();
+      if (!w && /^(UL|OL|BLOCKQUOTE)$/.test(tag)) walk(n, n.cloneNode(false).outerHTML.replace(/<\/\w+>$/, ''));
+      else if (tag === 'DIV' && !n.attributes.length && n.querySelector('div,p,ul,ol,blockquote,table,hr,h1,h2,h3,h4,h5,h6')) walk(n, w);
+      else add([n], w, false);
+    });
+    flush();
+  };
+  walk(tpl.content, '');
+  return out;
+}
+function joinBlocks(list) {
+  let out = '', w = '';
+  const close = () => { if (w) out += '</' + /^<(\w+)/.exec(w)[1] + '>'; };
+  list.forEach((b, i) => {
+    if (b.w !== w) { close(); w = b.w; out += w; }
+    out += b.h;
+    const nx = list[i + 1], more = nx && nx.w === w;
+    if (b.loose && ((more && nx.loose) || !b.h)) out += '<br>';
+  });
+  close();
+  return out;
+}
+function sameBlocks(a, b) { return a.length === b.length && a.every((x, i) => x.h === b[i].h && x.w === b[i].w); }
+/** 同じ中身どうしの組 [[aの番号, bの番号], …]（順番を保って、できるだけ多く・長いものから） */
+function lcsPairs(a, b) {
+  const out = [], tail = [];
+  let s = 0, ea = a.length, eb = b.length;
+  while (s < ea && s < eb && a[s].k === b[s].k) { out.push([s, s]); s++; }
+  while (ea > s && eb > s && a[ea - 1].k === b[eb - 1].k) { ea--; eb--; tail.unshift([ea, eb]); }
+  const W = Array.from({ length: ea - s + 1 }, () => new Int32Array(eb - s + 1));
+  for (let i = ea - 1; i >= s; i--) for (let j = eb - 1; j >= s; j--) {
+    W[i - s][j - s] = Math.max(W[i - s + 1][j - s], W[i - s][j - s + 1], a[i].k === b[j].k ? W[i - s + 1][j - s + 1] + a[i].n : 0);
+  }
+  for (let i = s, j = s; i < ea && j < eb;) {
+    if (a[i].k === b[j].k && W[i - s][j - s] === W[i - s + 1][j - s + 1] + a[i].n) { out.push([i, j]); i++; j++; }
+    else if (W[i - s + 1][j - s] >= W[i - s][j - s + 1]) i++; else j++;
+  }
+  return out.concat(tail);
+}
+/** 元の無い2つを合わせる。同じ段落は1つ（書式の違いは b＝新しい方）、違うところは a・b の順に両方。
+ *  tidy: 片方がもう片方の続き（書き足した段落）なら、長い方だけにする */
+function mergeBlocks2(a, b, tidy) {
+  if (tidy && a.every(x => !x.k)) return b;
+  if (tidy && b.every(x => !x.k)) return a;
+  const pairs = lcsPairs(a, b), pa = new Set(pairs.map(p => p[0]));
+  const left = a.filter((x, i) => x.k && !pa.has(i)).map(x => x.k);   // 順番だけが違う段落は2度入れない
+  const fresh = x => { const i = x.k ? left.indexOf(x.k) : -1; if (i >= 0) left.splice(i, 1); return i < 0; };
+  const has = (x, y) => y.k && x.t.startsWith(y.t) && y.m.every(z => x.m.includes(z));   // x は y の続き
+  const out = [];
+  let i = 0, j = 0;
+  pairs.concat([[a.length, b.length]]).forEach(([p, q]) => {
+    const ga = a.slice(i, p);
+    const gb = b.slice(j, q).filter(fresh).filter(y => {
+      if (!tidy) return true;
+      const n = ga.findIndex(x => has(x, y) || has(y, x));
+      if (n < 0) return true;
+      if (!has(ga[n], y)) ga[n] = y;
+      return false;
+    });
+    out.push(...ga, ...gb);
+    if (p < a.length) out.push(b[q]);
+    i = p + 1; j = q + 1;
+  });
+  return out;
+}
+/** 元（o）から a・b がそれぞれ変えたところを合わせる。片方だけが変えた・消したところは、その通りにする */
+function mergeBlocks3(o, a, b) {
+  const A = new Map(lcsPairs(o, a)), B = new Map(lcsPairs(o, b));
+  const keys = l => l.map(x => x.k), same = (x, y) => x.length === y.length && x.every((v, i) => v.k === y[i].k);
+  const chunk = (oc, ac, bc) => {
+    if (same(ac, oc)) return bc;
+    if (same(bc, oc) || same(ac, bc)) return ac;
+    const ok = keys(oc), ak = keys(ac), bk = keys(bc);
+    // a が直した（消した）元の段落が b に残っていれば、そこを a の書いたものに替える（逆も）
+    const put = (into, own, other) => {
+      const add = own.filter(x => !ok.includes(x.k) && !(x.k && keys(into).includes(x.k)));
+      let done = false;
+      const out = into.flatMap(x => {
+        if (!ok.includes(x.k) || other.includes(x.k)) return [x];
+        if (done) return [];
+        done = true;
+        return add;
+      });
+      return done ? out : null;
+    };
+    return put(bc, ac, ak) || put(ac, bc, bk) || mergeBlocks2(ac, bc, false);
+  };
+  const out = [];
+  let i = 0, p = 0, q = 0;
+  for (let n = 0; n <= o.length; n++) {
+    const end = n === o.length;
+    if (!end && !(A.has(n) && B.has(n))) continue;
+    const pa = end ? a.length : A.get(n), pb = end ? b.length : B.get(n);
+    out.push(...chunk(o.slice(i, n), a.slice(p, pa), b.slice(q, pb)));
+    if (!end) out.push(b[pb].h === o[n].h && b[pb].w === o[n].w ? a[pa] : b[pb]);   // 書式だけの違いは、変えた方
+    i = n + 1; p = pa + 1; q = pb + 1;
+  }
+  return out;
+}
+/** 画面の本文（html）に、届いた分（base → incoming で変わったところ）を混ぜる */
+function mergeHtml3(html, incoming, base) { return joinBlocks(mergeBlocks3(splitBlocks(base), splitBlocks(incoming), splitBlocks(html))); }
+function mergeTitle(a, b, base) {
+  if (a === b || a === base) return b;
+  if (b === base) return a;
+  const plain = t => !(t || '').trim() || t === DEFAULT_ENTRY_TITLE;
+  if (plain(a)) return b || a;
+  if (plain(b) || a.includes(b)) return a;
+  return b.includes(a) ? b : [...new Set(a.split(' / ').concat(b.split(' / ')))].join(' / ');
+}
+/** どちらも変わった日記を1つにする。古い方・新しい方の順に並べるので、どの端末で混ぜても同じ並びになる。
+ *  返り値 { entry, mixed: 両方の文を混ぜた（片方がもう片方を含んでいれば、その方をそのまま使う） } */
+function mergeEntryPair(l, r, doc, typing) {
+  const lt = typing ? Date.now() : entryTime(l), rt = entryTime(r);
+  const [a, b] = lt < rt || (lt === rt && String(l.content) < String(r.content)) ? [l, r] : [r, l];
+  const A = splitBlocks(entryContentAsHtml(a)), B = splitBlocks(entryContentAsHtml(b));
+  const blocks = doc ? mergeBlocks3(splitBlocks(doc.html), A, B) : mergeBlocks2(A, B, true);
+  const ta = a.tags || [], tb = b.tags || [];
+  const tags = [...new Set(ta.concat(tb))].filter(t => !doc || !doc.tags.includes(t) || (ta.includes(t) && tb.includes(t)));
+  const title = mergeTitle(a.title || '', b.title || '', doc ? doc.title : undefined);
+  const date = doc && b.date === doc.date ? a.date : b.date;
+  const is = (e, bl) => (e.title || '') === title && e.date === date && sameBlocks(bl, blocks)
+    && (e.tags || []).length === tags.length && tags.every(t => (e.tags || []).includes(t));
+  const pick = is(b, B) ? b : is(a, A) ? a : null;
+  const entry = pick || Object.assign({}, b, { title, date, tags, content: joinBlocks(blocks), contentFormat: 'html',
+    createdAt: new Date(a.createdAt || 0) < new Date(b.createdAt || 0) ? a.createdAt : b.createdAt });
+  // 選んだ版がいちばん新しくなければ時刻を進める（時刻だけで決める旧版の端末でも、混ぜた方が残るように）
+  if (!pick || entryTime(pick) < Math.max(entryTime(l), rt)) entry.updatedAt = stampAfter(l, r);
+  return { entry, mixed: !pick };
+}
+/** 両方の文を混ぜたことを知らせる（dates: 混ぜた日記の日付） */
+function tellMixed(dates, where) {
+  if (!dates || !dates.length) return;
+  const more = dates.length > 1 ? `ほか${dates.length - 1}件` : '';
+  showToast(`${monthDayLabel(dates[0])}の日記${more}は${where}でも書かれていたので、両方の文を残してまとめました`, 'warning');
+}
+
+/** seen: 最後にそろったときの控え（seenOf・driveSeenFor）。無ければ、これまでどおり新しい方が勝つ。
+ *  返り値の mixed: 両方の文を混ぜた日記の日付 / unsent: 相手より進んだ（送る必要のある）件数 */
+function mergeEntriesByUpdatedAt(localEntries, incomingEntries, tombs, seen) {
   const tombAt = {};
   (tombs || []).forEach(t => { if (t && t.id) tombAt[t.id] = Math.max(tombAt[t.id] || 0, t.at || 0); });
   // 墓標より後に編集されたものだけ生き残す（sync.js の mergeById と同じ規則）
   const alive = e => { const at = tombAt[e && e.id]; return !(at && entryTime(e) <= at); };
+  // いま打っている日記は、時刻がまだ進んでいなくても「いま直した」とみなす
+  const typing = e => !!(seen && isDirty && currentEntry && e.id === currentEntry.id);
 
-  const map = new Map();
-  (localEntries || []).filter(alive).forEach(e => map.set(e.id, e));
-  let added = 0, updated = 0;
+  const map = new Map(), mixed = [];
+  (localEntries || []).filter(e => alive(e) || typing(e)).forEach(e => map.set(e.id, e));
+  let added = 0, updated = 0, unsent = 0;
 
   (incomingEntries || []).filter(alive).forEach(e => {
     const cur = map.get(e.id);
@@ -5942,13 +6393,24 @@ function mergeEntriesByUpdatedAt(localEntries, incomingEntries, tombs) {
       added++;
       return;
     }
-    if (entryTime(e) > entryTime(cur)) {
+    const side = changedSide(cur, e, seen, typing(cur));
+    if (side === 'remote') {
       map.set(e.id, e);
       updated++;
+    } else if (side === 'both') {
+      const doc = seen.docs.get(e.id);
+      const m = mergeEntryPair(cur, e, doc && doc.at === seen.at[e.id] ? doc : null, typing(cur));
+      map.set(e.id, m.entry);
+      if (m.entry !== cur) updated++;
+      if (m.entry !== e || m.entry.updatedAt !== e.updatedAt) unsent++;
+      if (m.mixed) mixed.push(m.entry.date);
+    } else if (seen && entryTime(cur) < entryTime(e)) {
+      cur.updatedAt = stampAfter(cur, e);   // 手元だけが変わったのに時刻が古い（時計の遅れた端末）
+      unsent++;
     }
   });
 
-  return { merged: Array.from(map.values()), added, updated };
+  return { merged: Array.from(map.values()), added, updated, mixed, unsent };
 }
 
 // マージ後に「同じ日付の日記が2件（別ID）」になった場合の救済。
@@ -5966,7 +6428,7 @@ function htmlIsBlank(html) {
 function dedupeEntriesByDate(list) {
   const byDate = new Map();
   const out = [];
-  let mergedCount = 0;
+  let mergedCount = 0, changed = 0;
   list.forEach(e => {
     if (!e || !e.date) { out.push(e); return; }
     const cur = byDate.get(e.date);
@@ -5977,7 +6439,8 @@ function dedupeEntriesByDate(list) {
     const base = t2 > t1 ? e : cur;
     const other = t2 > t1 ? cur : e;
     const bHtml = entryContentAsHtml(base);
-    const oHtml = entryContentAsHtml(other);
+    let oHtml = entryContentAsHtml(other);
+    const sum = () => JSON.stringify([base.title, base.content, base.tags || []]), was = sum();
     // 「今日を書く」で作っただけの空の日記に、ほかの端末で書いた同じ日の日記が届いたときは、
     // 区切り（統合: …）を入れずにそのまま中身を使う。題名も、決まりの「今日の出来事」のままなら向こうのものにする
     if (htmlIsBlank(bHtml) && !htmlIsBlank(oHtml)) {
@@ -5986,21 +6449,27 @@ function dedupeEntriesByDate(list) {
       if ((!base.title || base.title === DEFAULT_ENTRY_TITLE) && other.title) base.title = other.title;
     } else if (oHtml && oHtml !== bHtml && bHtml.indexOf(oHtml) === -1 && !htmlIsBlank(oHtml)) {
       const label = escapeHtml('（統合: ' + (other.title || '別の日記') + '）');
-      base.content = bHtml + '<hr><div>' + label + '</div>' + oHtml;
-      base.contentFormat = 'html';
+      // 前に統合した段落が両方にあれば、書き足された段落だけを足す（同じ文を2度並べない。v55）
+      const have = new Set(splitBlocks(bHtml).map(x => x.k).filter(Boolean)), ob = splitBlocks(oHtml);
+      if (ob.some(x => have.has(x.k))) oHtml = joinBlocks(ob.filter(x => !have.has(x.k)));
+      if (!htmlIsBlank(oHtml.replace(/<hr>/g, ''))) {
+        base.content = bHtml + '<hr><div>' + label + '</div>' + oHtml;
+        base.contentFormat = 'html';
+      }
     } else if (!base.content && other.content) {
       base.content = other.content;
       base.contentFormat = other.contentFormat || 'html';
     }
     base.tags = [...new Set([...(base.tags || []), ...(other.tags || [])])];
-    base.updatedAt = new Date().toISOString();
+    // 中身が変わったときだけ時刻を進める。もう統合済みなのに進めると、毎回「手元で直した」ことになる（v55）
+    if (sum() !== was) { base.updatedAt = stampAfter(base, other); changed++; }
     if (base !== cur) {
       byDate.set(e.date, base);
       const idx = out.indexOf(cur);
       if (idx > -1) out[idx] = base;
     }
   });
-  return { entries: out, merged: mergedCount };
+  return { entries: out, merged: mergedCount, changed };
 }
 
 // Drive上の中身を読み解く。暗号化されていて今の鍵で開けないときは例外にする。
@@ -6103,6 +6572,7 @@ function driveReady(quiet) {
 }
 
 async function drivePullAndMerge(quiet = false) {
+  if (!autoSyncDriveEnabled) driveTriedOff = true;
   syncInFlight++;   // 取り込み中は掃除を止める（受け取った画像を先に消してしまうため）
   paintDriveChip();
   try {
@@ -6153,24 +6623,32 @@ async function drivePullAndMerge(quiet = false) {
       let imgFailed = 0;
       if (Array.isArray(data.images) && data.images.length) imgFailed = await restoreImages(data.images);
       if (imgFailed) driveWarn('imgRestore', `Driveの画像${imgFailed}枚を端末に取り込めませんでした（空き容量をご確認ください）`, quiet);
-      const r = mergeEntriesByUpdatedAt(entries, incoming, tombs);
+      // 別のタブが先に取り込んだ・書いた分を手元にそろえてから比べる（古い一覧のままだと「手元が変わった」と取り違える。v55）
+      const seen = await driveSeenFor(D, tok, ff, incoming);
+      if (!(await absorbOtherTab())) return;
+      const got = seenOf(incoming);
+      const r = mergeEntriesByUpdatedAt(entries, incoming, tombs, seen);
       const d = dedupeEntriesByDate(r.merged);
       entries = d.entries;
-      // マージでオブジェクトが差し替わっている可能性があるため、編集中エントリを引き直す。
+      // マージでオブジェクトが差し替わっている可能性があるため、編集中エントリを引き直し、画面も合わせる。
       // 消えていたらここでエディタを閉じて知らせる（黙って入力を捨てない）
       const lostCurrent = rebindCurrentEntryAfterMerge();
-      await saveEntriesToStorage();
+      // そろった版として覚えるのは、手元に保存できてから（保存できていないのに覚えると、次に手元の古い版で上書きする）
+      if (await saveEntriesToStorage()) saveDriveSeen(got);
       renderCalendar();
       renderEntriesList();
-      // 通信の往復中に打ち始めていたら本文は描き直さない（打った文字が消えるため）。
-      // ただし開いていた日記自体が消えた場合は rebind 側で描き直し済み
-      if (!lostCurrent && !isDirty) renderEditor();
+      // 日記を開いていないときの空の画面だけ描き直す（「この日に書く」の日の日記が届いたとき）。
+      // 開いている日記の画面は rebind が合わせている。ここで作り直すとカーソルが外れ、続けて打った文字が消えていた（v55）
+      if (!lostCurrent && !currentEntry) renderEditor();
+      // 混ぜたものは手元で直したのと同じ。Drive にも送る
+      if (r.unsent || d.changed) driveAutoPush();
       setDriveSyncProblem(null);
       driveLastErr = null;
       driveNoteSynced();
       if (!quiet || r.added || r.updated) {
         showToast(`Drive: 追加${r.added} 更新${r.updated}` + (d.merged ? ` 同日統合${d.merged}` : ''), 'success');
       }
+      tellMixed(r.mixed, 'ほかの端末');
       // 他端末で貼った写真は、写真ごとのファイルから受け取る（端末に無い・読めないものだけ）
       const drec = isEncBlob(raw) ? raw.salt : 'plain';
       let fetchFailed = 0;
@@ -6301,6 +6779,7 @@ async function drivePushRun(quiet = false) {
 }
 
 async function drivePushAllOnce(quiet) {
+  if (!autoSyncDriveEnabled) driveTriedOff = true;
   syncInFlight++;   // 送信中は掃除を止める（相手から受け取った画像を消さないため）
   paintDriveChip();
   try {
@@ -6385,8 +6864,11 @@ async function drivePushAllOnce(quiet) {
         return;
       }
     }
+    const seen = await driveSeenFor(D, tok, ff, remoteEntries);
+    if (!(await absorbOtherTab())) return;   // 別のタブの分をそろえてから比べる（取り込みと同じ）
+    const got = seenOf(remoteEntries);
     const before = JSON.stringify(entries);
-    const r = mergeEntriesByUpdatedAt(entries, remoteEntries, tombs);
+    const r = mergeEntriesByUpdatedAt(entries, remoteEntries, tombs, seen);
     const d = dedupeEntriesByDate(r.merged);
     entries = d.entries;
     // 開いていた日記がマージで消えたら、その場でエディタを閉じて知らせる（B-2）
@@ -6394,6 +6876,13 @@ async function drivePushAllOnce(quiet) {
     const changed = restoredNow || JSON.stringify(entries) !== before;
     // 3) マージ結果をまずローカルへ。ここで保存できないならDriveも触らない
     if (changed && !(await saveEntriesToStorage())) return;
+    if (merged) saveDriveSeen(got);
+    tellMixed(r.mixed, 'ほかの端末');
+    if (changed) {
+      renderCalendar();
+      renderEntriesList();
+      if (!lostCurrent && !currentEntry) renderEditor();   // 開いている日記の画面は rebind が合わせている（取り込みと同じ）
+    }
 
     // 0件になったのが「墓標で全部消した」結果なら、それは正当な削除なので通す。
     // ここを止めると、全部消したときに削除がDriveへ永久に伝わらない（B-5）
@@ -6414,6 +6903,7 @@ async function drivePushAllOnce(quiet) {
     }
     // ここまでに保存された変更は、これから書く diary.json に入る（このあとの変更は次の同期で送る）
     const sentUpTo = Date.now();
+    const sent = seenOf(entries);   // 送っている間に打った分を「送った」ことにしないよう、書く中身と同時に控える
     const obj = await buildSyncObject(tombs, null, encTo, true);
     // 平文から暗号化へ（または別の鍵へ）変わるときは、書き換えずに作り直す（古い版を Drive に残さない）
     const recreate = !!(fileId && encTo && rawRemote && (!isEncBlob(rawRemote) || rawRemote.salt !== encTo.salt));
@@ -6422,6 +6912,7 @@ async function drivePushAllOnce(quiet) {
       allowEmpty: emptyByTombstone || remoteBroken
     });
     driveSetSyncFile(up.id);
+    saveDriveSeen(sent);
     noteDriveEnc(obj);
     if (!encTo || encTo.mine) clearDriveReplace();   // Drive はこの端末の設定どおりになった
     markBackupDone();
@@ -6437,11 +6928,6 @@ async function drivePushAllOnce(quiet) {
     driveNoteSynced();
     if (remoteBroken) {
       driveWarn('remoteCorrupt', 'Drive上の日記が壊れていたため、この端末の内容で作り直しました', quiet);
-    }
-    if (changed) {
-      renderCalendar();
-      renderEntriesList();
-      if (!lostCurrent && !isDirty) renderEditor(); // 打っている最中は本文を描き直さない
     }
     if (!quiet) showToast('Driveへ保存しました', 'success');
     // 5) 書けたあとの片付け。重複した diary.json（中身は寄せ済み）、他端末の写真の受け取り、
@@ -6534,23 +7020,32 @@ async function driveRebuildRemote(quiet = false) {
       }
       // 写真を先に送る（Drive にあるものはそのまま使う）
       const map = await driveImgMap(D, tok, encTo ? encTo.salt : 'plain', ff.foreign);
-      const missing = await drivePushImgs(D, tok, encTo, map);
+      const { missing, failed } = await drivePushImgs(D, tok, encTo, map);
       // 利用者が明示的に「作り直す」と言っているので、空でも止めない。
       // ただし写真が欠けたまま作り直すことは伝える（この端末にも Drive にも無い写真）
       if (missing && !quiet) {
         if (!confirm(`本文で使っている画像${missing}枚がこの端末にもDriveにも見つかりません。このまま作り直すと、その画像は表示できないままになります。続けますか？`)) return false;
       }
       const tombs = loadTombstones();
+      const sent = seenOf(entries);
       const obj = await buildSyncObject(tombs, null, encTo, true);
       const recreate = !!(fileId && encTo && rawRemote && (!isEncBlob(rawRemote) || rawRemote.salt !== encTo.salt));
       const up = await driveUploadDiaryObject(D, tok, obj, { count: entries.length, fileId, recreate, allowEmpty: true });
       driveSetSyncFile(up.id);
+      saveDriveSeen(sent);
       noteDriveEnc(obj);
       if (!encTo || encTo.mine) clearDriveReplace();
       markBackupDone();
       setDriveSyncProblem(null);
+      driveLastErr = null;
+      // 送れなかった写真・ファイルは、送れていない印を付けて次の同期でもう一度送る（「Driveへ保存」と同じ。v55）
+      driveAttFailed = failed;
       driveNoteSynced();
       if (!quiet) showToast('Driveを作り直しました', 'success');
+      if (failed) {
+        driveMarkPending();
+        driveWarn('attUpload', `写真・ファイル${failed}件をまだ Drive へ送れていません（通信が遅い・不安定なため）。日記の本文は送りました。次の同期でもう一度送ります`, quiet);
+      }
       return true;
     });
   } catch (err) {
@@ -6562,6 +7057,7 @@ async function driveRebuildRemote(quiet = false) {
 
 function toggleAutoSyncDrive() {
   autoSyncDriveEnabled = document.getElementById('autoSyncDrive').checked;
+  driveAutoChanged();
   // 入口（☁）の「自動同期」と同じスイッチ。旧版のキーにも書いておく（同じ端末に古い版のタブが残っていても食い違わない）
   try {
     localStorage.setItem(AUTO_SHARED_KEY, autoSyncDriveEnabled ? '1' : '0');
@@ -6598,6 +7094,7 @@ function driveClearPending(upTo) {
 }
 function driveNoteSynced() {
   drivePullLastAt = Date.now();
+  driveTriedOff = driveAttFailed > 0;   // うまくいった。送れなかった添付だけは出し続ける
   try { localStorage.setItem(DRIVE_LAST_KEY, String(Date.now())); } catch (e) {}
 }
 function driveLastAt() { try { return Number(localStorage.getItem(DRIVE_LAST_KEY)) || 0; } catch (e) { return 0; } }
@@ -6609,9 +7106,17 @@ function driveWasConnected() {
 }
 let drivePullLastAt = 0;
 let driveLastErr = null;       // 静かな同期の最後の失敗（入口の☁に出す。うまくいったら消す）
+let driveTriedOff = false;     // 自動同期が OFF のまま自分で同期して、まだうまくいっていない（入口の☁に出してよい）
+/** 自動同期のスイッチが変わった。自動のときの失敗を、OFF にしたあとまで出し続けない */
+function driveAutoChanged() { driveTriedOff = false; if (!autoSyncDriveEnabled) driveLastErr = null; }
 /** 入口（index.html）の☁に出す、日記帳の同期の困りごと（無ければ null） */
 function diarySyncTrouble() {
-  if (!autoSyncDriveEnabled) return null;
+  // 自動同期が OFF なら、OFF にしてから自分で同期したときの失敗だけを出す。以前は何も出さなかったので、
+  // 「今すぐ全部同期」が失敗しても「✅ たった今」のままだった（v55）
+  if (!autoSyncDriveEnabled) {
+    if (!driveTriedOff) return null;
+    if (drivePendingAt() && !driveHasToken() && driveWasConnected()) return '未送信の日記があります（「今すぐ全部同期」で送れます）';
+  }
   const blocked = syncBlockedReason();
   if (blocked && driveWasConnected()) return blocked;
   return driveSyncProblem || driveLastErr || (driveAttFailed ? `写真・ファイル${driveAttFailed}件をまだ送れていません（通信が遅いため）` : null);
@@ -6730,8 +7235,8 @@ function paintDriveChip() {
   el.title = tip;
   el.setAttribute('aria-label', txt.replace(/^\S+\s/, '') + '。' + tip);
 }
-// ログインの期限は時間で切れるので、ときどき描き直す
-setInterval(() => { try { paintDriveChip(); } catch (e) {} }, 60000);
+// ログインの期限は時間で切れるので、ときどき描き直す（日付が変わったかも、ここで見る）
+setInterval(() => { try { paintDriveChip(); followToday(); } catch (e) {} }, 60000);
 // アプリ・タブに戻ってきたら取り込む（スマホで裏に回していたあいだに、ほかの端末で書いた分）
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
@@ -6920,7 +7425,11 @@ window.addEventListener('message', (e) => {
     if(d.nkSync==='status'){ report(); reportEnc(); return; }
     if(d.nkSync==='now'){ syncNow().then(function(){setTimeout(report,300);}).catch(report); return; }
     // シェルの☁パネルから移設した操作
-    if(d.nkSync==='markdown'){ try{ window.exportMarkdown(); }catch(err){} return; }
+    if(d.nkSync==='markdown'){
+      // ロック中はパスフレーズを聞く。別のタブを見ていると、隠れたまま何も起きないように見えていた（v55）
+      try{ if(appLocked) parent.postMessage({knTab:'diary'},'*'); window.exportMarkdown(); }catch(err){}
+      return;
+    }
     if(d.nkSync==='share'){ try{ window.shareBackup(); }catch(err){} return; }
     // 困ったとき用（入口の☁から）。トークンは入口がクリックの中で取ってある（ここは押した直後ではないため）
     if(d.nkSync==='drivePull'){
@@ -6933,7 +7442,8 @@ window.addEventListener('message', (e) => {
       try{ localStorage.removeItem('shared:gd:token'); }catch(err){}
       // クライアントIDが変わると appDataFolder も別の置き場になる。前の置き場の diary.json と写真のidは捨てる
       // （Drive の暗号化の控え diaryDriveEnc は残す。平文で上書きしないほうへ倒す）
-      try{ localStorage.removeItem('diary:gd:file'); localStorage.removeItem('diary:gd:img'); }catch(err){}
+      // （同期の控え diary:gd:base も捨てる。前の置き場とそろっていても、次の置き場とそろっているとは言えない。v55）
+      try{ localStorage.removeItem('diary:gd:file'); localStorage.removeItem('diary:gd:img'); localStorage.removeItem('diary:gd:base'); }catch(err){}
       return;
     }
   });
