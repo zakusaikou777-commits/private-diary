@@ -446,7 +446,9 @@ await section("4. ふり返りの問いと欄・一覧で直す・消す・さ�
   // さがす
   await P.page.fill("#jsearch", "レモン");
   items = await P.ev(() => [...document.querySelectorAll("#jlist .jitem")].map((x) => x.textContent));
-  ok(items.length === 1 && items[0].includes("レモン"), "お題でさがせる", items);
+  // いま終えた練習のお題は無作為なので、同じレモンのお題に当たることがある。そのときは2件が正しい
+  const lemons = h.filter((x) => (x.scene || "").includes("レモン")).length;
+  ok(lemons >= 1 && items.length === lemons && items.every((x) => x.includes("レモン")), "お題でさがせる", items);
   await P.page.fill("#jsearch", "錆びた");
   items = await P.ev(() => [...document.querySelectorAll("#jlist .jitem")].map((x) => x.textContent));
   ok(items.length === 1 && items[0].includes("引き潮"), "印象に残った像でもさがせる", items);
