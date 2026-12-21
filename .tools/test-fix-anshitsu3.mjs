@@ -12,7 +12,7 @@
    5. 落ちた直後に「はじめる」を押しても、前の練習の「記録しますか」は終わったあとに聞く（別のタブで続いていたら聞かない）
    6. 「履歴を消去」は練習の外でだけ。終了画面の記録が同期で消えたら、そう出して「記録する」で残し直せる
    7. 欄ごとの同期：片方で鮮明さ、もう片方でメモを直しても、両方残る
-   8. 記録の無い録音を片付ける（書いたばかりは残す）・storage.persist・200MBの知らせ（1回）・手元の録音は3件まで
+   8. 記録の無い録音の数を出す（v55: 自動では消さない）・storage.persist・200MBの知らせ（1回）・手元の録音は3件まで
    9. 「あと1分」を待っているあいだに一時停止しても、再開したら伝える
   10. 読み上げ（スクリーンリーダー）：スイッチ・選択ボタン・暗い画面の説明・「記録しますか」へのフォーカス
    UX: 長さを覚える・はじめる前の Space で始めない・暗いときの Space は暗いまま止める・分は切り捨て・
@@ -444,7 +444,7 @@ await section("7. 欄ごとの同期：片方で鮮明さ、もう片方でメ�
 });
 
 // ── 8. 録音の置き場 ──
-await section("8. 記録の無い録音を片付ける・storage.persist・200MBの知らせ・手元の録音は3件まで", async () => {
+await section("8. 記録の無い録音・storage.persist・200MBの知らせ・手元の録音は3件まで", async () => {
   const P = await openPage({ voice: { cueSec: 0 }, seed: { "image-streaming:v1": H([{ date: "2026-11-06", ts: 333, sec: 300, scene: "録音あり" }]) } });
   await P.ev(async () => {
     const now = Date.now(), MB = 1048576;
@@ -465,11 +465,12 @@ await section("8. 記録の無い録音を片付ける・storage.persist・200MB
   });
   await P.page.reload(); await P.run(1000); await P.settle(8);
   const k = await idbKeys(P);
-  ok(JSON.stringify(k.meta) === JSON.stringify(["222", "333"]) && JSON.stringify(k.clips) === JSON.stringify(["222", "333"]),
-    "記録の無い古い録音は片付け、書いたばかりのものと記録のあるものは残す", k);
-  ok(/2件/.test(await P.text("recStore") || ""), "「この端末の録音」の件数にも、片付けたものは数えない", await P.text("recStore"));
+  // v55: 記録の無い録音を自動では消さない（古いバックアップから戻した直後に、録音だけ失われていた）。選んだときだけ消す
+  ok(k.meta.length === 3 && k.clips.length === 3, "記録の無い録音も、自動では消さない（v55）", k);
+  ok(/3件/.test(await P.text("recStore") || "") && /記録の無い録音だけ消す（1件/.test(await P.text("recStore") || ""),
+    "「この端末の録音」に、記録の無い録音の数を出す（書いたばかりのものは数えない）", await P.text("recStore"));
   const t1 = await P.toast();
-  ok(/録音が 2件・2\d\d\.\dMB/.test(t1), "録音の合計が200MBを超えたら知らせる", t1);
+  ok(/録音が 3件・2\d\d\.\dMB/.test(t1), "録音の合計が200MBを超えたら知らせる", t1);
   await P.page.reload(); await P.run(1000); await P.settle(8);
   ok(!(await P.toast()), "知らせは一度だけ（開き直しても、また出さない）", await P.toast());
   okErrors(P.errs, "8 片付け");

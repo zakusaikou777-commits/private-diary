@@ -1380,18 +1380,26 @@
     }, function(){});
   }
   /* 消した記録（ほかの端末で消したものも、同期で届く）の録音を片付ける。
-     v54: 記録そのものが無い録音も片付ける（バックアップから戻した・容量不足で記録が残らなかった など）。
-     以前は件数と容量に数えられたまま、聞くことも1件ずつ消すこともできずに残っていた。
-     書いたばかりのもの（別のタブで記録した直後など）と、いまの終了画面のものは残す。
-     記録を読めなかった（壊れていた・保存できない環境）ときは、記録が無いとは言えないので触らない */
-  var AUDIO_GRACE = 12 * 3600 * 1000, histOK = false;
+     v55: 片付けるのは「消した」と分かっているものだけ。v54 では記録そのものが無い録音も片付けていたが、
+     古いバックアップから戻した直後は、そのあとの記録がまだ同期で帰ってきていないだけなので、
+     この端末にしか無い録音まで消していた。記録の無い録音は数えておき（strayAudio）、本人が選んだときだけ消す */
   function purgeGoneAudio(){
-    var gone = Object.create(null), have = Object.create(null), now = Date.now();
+    var gone = Object.create(null);
     S.clearedKeys.forEach(function(k){ gone[k] = 1; });
-    S.history.forEach(function(h){ have[recKey(h)] = 1; });
     Object.keys(audioMeta).forEach(function(k){
-      if(gone[k] || (S.clearedAt && /^\d+$/.test(k) && Number(k) <= S.clearedAt)){ audioDel(k); return; }
-      if(histOK && store.persistent && !have[k] && k !== S.doneKey && now - (audioMeta[k].at || 0) > AUDIO_GRACE) audioDel(k);
+      if(gone[k] || (S.clearedAt && /^\d+$/.test(k) && Number(k) <= S.clearedAt)) audioDel(k);
+    });
+  }
+  /* 記録の見当たらない録音の鍵（v55）。聞くことも1件ずつ消すこともできないので、件数の横に出す。
+     書いたばかりのもの（別のタブで記録した直後など）と、いまの終了画面のものは数えない。
+     記録を読めなかった（壊れていた・保存できない環境）ときは、記録が無いとは言えない */
+  var AUDIO_GRACE = 12 * 3600 * 1000, histOK = false;
+  function strayAudio(){
+    if(!histOK || !store.persistent) return [];
+    var have = Object.create(null), now = Date.now();
+    S.history.forEach(function(h){ have[recKey(h)] = 1; });
+    return Object.keys(audioMeta).filter(function(k){
+      return !have[k] && k !== S.doneKey && now - (audioMeta[k].at || 0) > AUDIO_GRACE;
     });
   }
   function audioTotal(){ var n = 0, b = 0; for(var k in audioMeta){ n++; b += audioMeta[k].size || 0; } return { n: n, bytes: b }; }
@@ -1914,7 +1922,7 @@
     purgeGoneAudio();                              // ほかの端末で消した記録の録音も片付ける
     if(S.jEdit && !findRec(S.jEdit)){ S.jEdit = ""; S.jDraft = null; }
     checkDoneGone();
-    renderTenten(); renderJournal();
+    renderTenten(); renderJournal(); renderRecStore();   // 記録が戻ると「記録の無い録音」の数が変わる（v55）
   }
   /* v54: 終了画面の記録が消えた（ほかの端末で消したものが同期で届いた など）。黙ったままだと、
      そのあと付けた鮮明さやメモがどこにも残らないので、消えたことを出し、「記録する」で残し直せるようにする */
@@ -1958,7 +1966,10 @@
   function setupSync(){
     var b = document.getElementById("bSync");
     if(!window.NKSync){ if(b) b.style.display = "none"; return; }
-    sync = NKSync.create({ app:"anshitsu", getLocal:syncGetLocal, setLocal:syncSetLocal, merge:syncMerge });
+    sync = NKSync.create({ app:"anshitsu", getLocal:syncGetLocal, setLocal:syncSetLocal, merge:syncMerge,
+      // 練習中・終了画面・「はじめる」では、つなぎ直しのログイン画面を出さない（v55。目を閉じて触っているところに
+      // 出て、練習が止まっていた）。待機中に画面のほかの所を押したときに出す
+      canAsk:function(e){ return S.phase === "idle" && !(e.target && e.target.closest && e.target.closest("#beginBtn, #recoverBox")); } });
     sync.onChange(paintSync);
     var br = NKSync.bridge({app:"anshitsu",label:"🎞️ 暗室",hideSel:["#syncWrap"],
       syncNow:function(){return sync.syncNow();},getStatus:function(){return sync.status();}});
@@ -2201,19 +2212,31 @@
         "iPhone では録音中、案内の声が小さくなったり受話口から聞こえたりすることがあります（イヤホンだと聞きやすくなります）。";
     renderRecStore();
   }
-  var recClearAsk = false;
+  var recClearAsk = "";    // 消すか聞いているもの（"" / "all"=全部 / "stray"=記録の無い録音だけ。v55）
   function renderRecStore(){
     var el = $("recStore"); if(!el) return;
     var t = audioTotal();
     el.hidden = !t.n;
-    if(!t.n){ recClearAsk = false; el.innerHTML = ""; return; }
-    el.innerHTML = '<span>この端末の録音：' + t.n + '件・' + fmtSize(t.bytes) + '</span>' + (recClearAsk
-      ? '<span class="clear-confirm">録音をすべて消しますか？（記録は残ります）<button class="link danger" id="recClearYes" type="button">消す</button><button class="link" id="recClearNo" type="button">やめる</button></span>'
-      : '<button class="link reset" id="recClear" type="button">録音を全部消す</button>');
-    var a = $("recClear"), y = $("recClearYes"), n = $("recClearNo");
-    if(a) a.addEventListener("click", function(){ recClearAsk = true; renderRecStore(); });
-    if(y) y.addEventListener("click", function(){ recClearAsk = false; audioClearAll(); });
-    if(n) n.addEventListener("click", function(){ recClearAsk = false; renderRecStore(); });
+    if(!t.n){ recClearAsk = ""; el.innerHTML = ""; return; }
+    var st = strayAudio(), sb = 0;
+    st.forEach(function(k){ sb += audioMeta[k].size || 0; });
+    if(!st.length && recClearAsk === "stray") recClearAsk = "";
+    var yesNo = '<button class="link danger" id="recClearYes" type="button">消す</button><button class="link" id="recClearNo" type="button">やめる</button></span>';
+    el.innerHTML = '<span>この端末の録音：' + t.n + '件・' + fmtSize(t.bytes) + '</span>' + (recClearAsk === "all"
+      ? '<span class="clear-confirm">録音をすべて消しますか？（記録は残ります）' + yesNo
+      : recClearAsk === "stray"
+      ? '<span class="clear-confirm">記録の見当たらない録音 ' + st.length + '件を消しますか？（元に戻せません。バックアップから戻したあとは、先に同期すると記録が戻ることがあります）' + yesNo
+      : '<button class="link reset" id="recClear" type="button">録音を全部消す</button>' +
+        (st.length ? '<button class="link reset" id="recStray" type="button">記録の無い録音だけ消す（' + st.length + '件・' + fmtSize(sb) + '）</button>' : ''));
+    var a = $("recClear"), s1 = $("recStray"), y = $("recClearYes"), n = $("recClearNo");
+    if(a) a.addEventListener("click", function(){ recClearAsk = "all"; renderRecStore(); });
+    if(s1) s1.addEventListener("click", function(){ recClearAsk = "stray"; renderRecStore(); });
+    if(y) y.addEventListener("click", function(){
+      var stray = recClearAsk === "stray"; recClearAsk = "";
+      if(!stray){ audioClearAll(); return; }
+      strayAudio().forEach(function(k){ audioDel(k); });   // 聞いているあいだに記録が戻ったものは残す（数え直す）
+    });
+    if(n) n.addEventListener("click", function(){ recClearAsk = ""; renderRecStore(); });
   }
   function todayMin(sec){ var m = Math.floor((sec || 0) / 60); return sec >= TEN_SEC ? m + "分 ✓" : m + "/10分"; }
   function renderLength(){
