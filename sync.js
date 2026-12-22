@@ -71,15 +71,26 @@
   /* ── 汎用マージ部品（各アプリから使う）───────────────────── */
   function itemTime(o) { return (o && (o.updatedAt || o.createdAt)) || 0; }
 
+  var DAY = 24 * 3600 * 1000;
+  var TOMB_TTL = 90 * DAY;    // 墓標（削除の記録）を残しておく期間
+  var TOMB_SURE = 80 * DAY;   // 最後の同期がこれより新しければ、そのあとの削除の墓標はまだ必ず残っている
+
   /** id ごとに updatedAt の新しい方を採用し、墓標で削除を反映する。
    *  pick(local, remote) を渡すと、勝った側をベースに個別調整できる
    *  （再生回数の合算など）。
    *
-   *  第3引数 lastSync は「Driveに無いローカル項目を残すか」の判定に使っていたが、
+   *  「Driveに無いローカル項目を残すか」は、項目の時刻と lastSync を比べて決めていたが、
    *  Driveのサーバー時刻と端末の時計を比べる形だったため、端末の時計が少しでも
    *  遅れていると、追加したばかりの項目が「古いもの」と誤判定されて消えていた。
    *  いまは各項目の synced 印（一度でも同期に成功したか）で判定する。
-   *  印が無いものは無条件で残すので、時計に依存しない。 */
+   *  印が無いものは無条件で残すので、時計に依存しない。
+   *
+   *  印があっても、墓標が無ければ削除とは限らない（v57）。このファイルは全アプリで1つなので、
+   *  2台がほとんど同時に送ると（別のアプリどうしでも）、書く直前の確認をどちらも通ってしまい、
+   *  あとから書いた方が、先に載った分を知らないまま上書きする。それを「他端末で削除された」と読み、
+   *  足したばかりのタスクや曲を、足した端末からも消していた。削除なら墓標が90日は残るので、最後の同期が
+   *  それより新しい（lastSync。日の単位で比べるだけなので、時計の多少のずれは効かない）のに墓標が無ければ、
+   *  上書きされただけとみなして残し、この同期で送り直す。 */
   function mergeById(localList, remoteList, lastSync, tombs, key, pick) {
     key = key || "id";
     // プロトタイプ無しにしておく。ふつうの {} だと id が "constructor" などのとき
@@ -88,6 +99,7 @@
     (tombs || []).forEach(function (t) {
       if (t && t.id) tombAt[t.id] = Math.max(tombAt[t.id] || 0, t.at || 0);
     });
+    var tombsKept = lastSync > 0 && Date.now() - lastSync < TOMB_SURE;
     var order = [], map = Object.create(null);
     function put(o) { var k = o[key]; if (!(k in map)) order.push(k); map[k] = o; }
     (remoteList || []).forEach(put);
@@ -96,11 +108,13 @@
       if (r === undefined) {
         // ローカルにしか無い場合:
         //  - まだ一度も同期していない(synced無し) → 新規なので必ず残す
-        //  - 同期済みなのにDriveから消えている → 他端末で削除された → 消す
+        //  - 同期済みで、墓標がある → 他端末で削除された → 消す
         //    ただし、その削除（墓標）より後にこの端末で編集していたら残す（編集が削除に勝つ。
         //    下の墓標の扱いと同じ決まり。以前はここだけ墓標を見ずに消していた）
+        //  - 同期済みなのに墓標も無い → ほかの端末に上書きされただけなので残す（v57）。
+        //    最後の同期が古く、墓標がもう片付いているかもしれないときは、削除されたとみなして消す
         var tk = tombAt[k];
-        if (!o.synced || (tk && itemTime(o) > tk)) put(o);
+        if (!o.synced || (k in tombAt ? tk && itemTime(o) > tk : tombsKept)) put(o);
         return;
       }
       var winner = itemTime(o) > itemTime(r) ? o : r;
@@ -119,7 +133,7 @@
 
   /** 墓標のマージ（90日で掃除）*/
   function mergeTombs(a, b) {
-    var TTL = 90 * 24 * 3600 * 1000, cut = Date.now() - TTL, m = Object.create(null);
+    var cut = Date.now() - TOMB_TTL, m = Object.create(null);
     [].concat(a || [], b || []).forEach(function (t) {
       if (!t || !t.id) return;
       var at = t.at || 0;
@@ -501,7 +515,8 @@
    *  ★これはDriveへ送る中身にだけ使う。ローカルに付けてよいのは
    *   アップロードが成功したあと（= 本当にDriveに載ったあと）だけ。
    *   送信前に付けると、送信が失敗したとき「同期済みなのにDriveに無い」＝
-   *   他端末での削除、と誤判定して、まだ一度も送っていないデータを消す。 */
+   *   他端末での削除、と誤判定して、まだ一度も送っていないデータを消す
+   *   （v57 からは墓標も見るので、それだけでは消えないが、長く開かなかった端末では今も効く）。 */
   function markSynced(v) {
     if (Array.isArray(v)) return v.map(markSynced);
     if (v && typeof v === "object") {
