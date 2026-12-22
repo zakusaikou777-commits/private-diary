@@ -23,6 +23,8 @@
 
 let clock = Date.parse("2026-10-01T00:00:00.000Z");
 function nowIso() { clock += 1000; return new Date(clock).toISOString(); }
+/** Drive の時計を合わせる（既定は決まった日から1秒ずつ。「最後の同期が最近か」を見る検証で使う） */
+export function setDriveClock(ms) { clock = ms; }
 
 function parseQ(q) {
   const out = { names: [], contains: [], parents: [], trashed: null, mime: null };
