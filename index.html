@@ -1298,7 +1298,9 @@ body.nk-dark .knnew{opacity:.12}
           for(var k in v){ if(Object.prototype.hasOwnProperty.call(v,k)) strip(v[k]); }
         }
       };
-      var o=JSON.parse(s); strip(o); return JSON.stringify(o);
+      var o=JSON.parse(s); strip(o);
+      if(o && Array.isArray(o.memos)) delete o.seen;   // 気になり帳のタブごとの印。残すと、開いているタブが直前の変更を復元した内容に足してしまう（v56）
+      return JSON.stringify(o);
     }catch(e){ return s; }   // 読めない形はそのまま（各アプリが自分で整える）
   }
   function knSetOrRemove(key, v){ if(typeof v==='string') localStorage.setItem(key, v); else localStorage.removeItem(key); }

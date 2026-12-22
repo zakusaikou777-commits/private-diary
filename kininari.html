@@ -449,10 +449,91 @@ function stampUpdated(next, prev) {
   const now = Date.now();
   return (next || []).map(o => {
     const p = prevById.get(o.id);
+    if (p === o && o.updatedAt) return o;   // 触っていない項目
     if (!p) return o.updatedAt ? o : { ...o, updatedAt: o.createdAt || now };
     if (contentSig(o) === contentSig(p)) return o.updatedAt ? o : { ...o, updatedAt: p.updatedAt || p.createdAt || now };
     return { ...o, updatedAt: now };
   });
+}
+/* ── 同じ端末の2つのタブ（v56）──────────────────────────────
+   保存は「全部のメモを読んで、変えて、全部書く」なので、2つのタブがほとんど同時に保存すると、あとから書いた方が
+   もう片方の変更ごと上書きしてしまう（ブラウザはタブの間で書いた内容が届くまでに少しかかるので、直前に読み直しても
+   避けられない）。そこで、タブごとに自分の変更を少しの間だけ控えておき（ownEdits）、保存する中身には「どのタブの
+   何番目の変更まで入っているか」（seen）を一緒に書く。自分の変更が入っていない内容が書かれたら、そこに当て直して
+   保存する（readLive と storage の知らせ）。seen の無い内容（バックアップの復元・前の版のタブ）には当て直さない。 */
+const TAB_ID = Math.random().toString(36).slice(2, 10);
+const OWN_EDIT_MS = 30000;
+let ownEdits = [], ownSeq = 0;
+/** 保存する文字列。seen は必ず最後に置く（seenOf が、全部を読まずに取り出せるように） */
+function packData(memos, folders, seen) {
+  const json = JSON.stringify({ memos, notebooks: folders });
+  return seen && Object.keys(seen).length ? json.slice(0, -1) + ',"seen":' + JSON.stringify(seen) + "}" : json;
+}
+function seenOf(raw) {
+  const m = /,"seen":(\{[^{}]*\})\}$/.exec(raw || "");
+  try { return m ? JSON.parse(m[1]) : null; } catch (e) { return null; }
+}
+const dataPart = raw => (raw || "").replace(/,"seen":\{[^{}]*\}\}$/, "}");
+/** このタブで変えたところを控える（prev → next で、足した・変えた・消した項目） */
+function ownEditNote(prev, next) {
+  const now = Date.now(), items = [];
+  const diff = (a, b, folder) => {
+    const was = new Map(a.map(o => [o.id, o])), ids = new Set();
+    for (const o of b) {
+      const p = was.get(o.id);
+      ids.add(o.id);
+      if (p !== o && (!p || contentSig(p) !== contentSig(o) || p.ord !== o.ord)) items.push({ folder, id: o.id, before: p || null, after: o });
+    }
+    for (const o of a) if (!ids.has(o.id)) items.push({ folder, id: o.id, before: o, after: null });
+  };
+  diff(prev.memos, next.memos, false);
+  diff(prev.folders, next.folders, true);
+  ownEdits = ownEdits.filter(e => now - e.at < OWN_EDIT_MS);
+  if (items.length) ownEdits.push({ seq: ++ownSeq, at: now, items });
+}
+/** 保存されている内容（raw）に、まだ入っていない自分の変更 */
+function ownEditsMissing(raw) {
+  if (!ownEdits.length) return [];
+  const seen = seenOf(raw), now = Date.now();
+  if (!seen) { ownEdits = []; return []; }
+  return ownEdits.filter(e => e.seq > (seen[TAB_ID] || 0) && now - e.at < OWN_EDIT_MS);
+}
+/** 自分の変更を当て直す。同じ項目の同じ欄が両方で変わっていたら、あとから書かれた方（live）を残す */
+function applyOwnEdits(live, edits) {
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const lists = { false: live.memos.slice(), true: live.folders.slice() };
+  let changed = false;
+  for (const e of edits) for (const { folder, id, before, after } of e.items) {
+    const list = lists[folder], at = list.findIndex(o => o.id === id);
+    if (!after) {
+      if (at >= 0) { list.splice(at, 1); changed = true; }
+      tombstonesAdd(id);   // 消した記録も、同時に書かれて消えていることがある
+    } else if (!before) {
+      if (at < 0) { folder ? list.push(after) : list.unshift(after); changed = true; }
+    } else if (at >= 0) {  // 無ければ、ほかのタブで消された。戻さない
+      const cur = list[at], o = { ...cur };
+      let hit = false, body = false;
+      for (const k of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        if (k === "updatedAt" || k === "synced" || same(before[k], after[k]) || !same(cur[k], before[k])) continue;
+        if (after[k] === undefined) delete o[k];else o[k] = after[k];
+        hit = true;
+        if (k !== "ord" && k !== "ordAt") body = true;
+      }
+      if (hit) {
+        if (body) o.updatedAt = Math.max(Date.now(), itemTime(cur) + 1);
+        list[at] = o;
+        changed = true;
+      }
+    }
+  }
+  return changed ? { memos: lists.false, folders: lists.true } : null;
+}
+/** 並びのある欄（タグ・リンク・添付）を、開いたとき（base）からの足し引きで合わせる */
+function mergeList3(base, mine, theirs) {
+  const key = v => v && typeof v === "object" ? v.id || JSON.stringify(v) : String(v);
+  const b = new Set((base || []).map(key)), m = new Set((mine || []).map(key)), t = new Set((theirs || []).map(key));
+  // 自分の並びを土台に、ほかで外したものを除き、ほかで足したものを後ろへ
+  return [...(mine || []).filter(v => !b.has(key(v)) || t.has(key(v))), ...(theirs || []).filter(v => !b.has(key(v)) && !m.has(key(v)))];
 }
 // 端末間マージ: id ごとに updatedAt の新しい方を採用し、墓標で削除を反映する
 // lastSync は「このファイルと最後に同期した時刻」。分からない（0）ときは初めての相手として扱う。
@@ -2840,6 +2921,9 @@ function MemoCard({
   const [time, setTime] = useState(memo.time);
   const [remind, setRemind] = useState(memo.remind ?? null);
   const [attachments, setAttachments] = useState(memo.attachments || []);
+  // 編集を開いたときのメモ。書きかけかどうか・どの欄を触ったかは、これと比べる（v56）。いまのメモ（memo）と比べると、
+  // 開いている間にほかのタブや端末で変わった分まで、自分が触ったことになってしまう
+  const baseRef = useRef(memo);
   const [viewer, setViewer] = useState(null);
   const { gcalBusy, calRegister, calUpdate, calUnregister } = useGcalActions(memo, onSetGcal, onToast);
   // ノート表示で作った（箱のある）メモは、ここの編集ではなくノートのページで書く（編集のしかたを1つにする）
@@ -2851,27 +2935,23 @@ function MemoCard({
   // 全画面で見る／書く。カードの中は狭くて、本文も表も窮屈だった。
   const [full, setFull] = useState(false);
   const openFull = (edit) => {
-    if (edit && noteEdit()) return;
-    if (edit) {
-      setT(memo.title); setB(memo.body); setCat(memo.category);
-      setTags(memo.tags || []); setLinks(memo.links || []); setFid(memo.notebookId);
-      setDate(memo.date); setTime(memo.time); setRemind(memo.remind ?? null);
-      setAttachments(memo.attachments || []);
-      setEditing(true);
-    }
+    if (edit) return begin();
     setFull(true);
   };
   /** 何か変わっているか。本文とタイトルだけを見ていたため、フォルダ・日付・
    *  時刻・通知・添付だけを直して閉じると、確認もなく捨てられていた。 */
-  const isDirty = () =>
-    t !== memo.title || b !== memo.body || cat !== memo.category ||
-    (fid ?? null) !== (memo.notebookId ?? null) ||
-    (date ?? null) !== (memo.date ?? null) ||
-    (time ?? null) !== (memo.time ?? null) ||
-    (remind ?? null) !== (memo.remind ?? null) ||
-    JSON.stringify(tags) !== JSON.stringify(memo.tags || []) ||
-    JSON.stringify(links) !== JSON.stringify(memo.links || []) ||
-    JSON.stringify(attachments) !== JSON.stringify(memo.attachments || []);
+  const isDirty = () => Object.keys(touched()).length > 0;
+  /** 開いたときから触った欄と、その中身 */
+  const touched = () => {
+    const base = baseRef.current;
+    const now = { title: t, body: b, category: cat, notebookId: fid, date, time, remind, tags, links, attachments };
+    const empty = { tags: [], links: [], attachments: [] };
+    const out = {};
+    for (const k in now) {
+      if (JSON.stringify(now[k] ?? null) !== JSON.stringify(base[k] ?? empty[k] ?? null)) out[k] = now[k];
+    }
+    return out;
+  };
   const closeFull = () => {
     // 書きかけを黙って捨てない
     if (editing && isDirty()) {
@@ -2948,6 +3028,7 @@ function MemoCard({
   const editDnd = dropPasteHandlers(added => setAttachments(prev => [...prev, ...added]));
   const begin = () => {
     if (noteEdit()) return;
+    baseRef.current = memo;
     setT(memo.title);
     setB(memo.body);
     setCat(memo.category);
@@ -2967,18 +3048,12 @@ function MemoCard({
       onToast({ title: "タイトルを入れてください", body: "" });
       return;
     }
-    onSave(memo.id, {
-      title: t.trim(),
-      body: sanitizeMemoHtml(b.trim()),
-      category: cat,
-      tags,
-      links,
-      notebookId: fid,
-      date,
-      time,
-      remind: date ? remind : null,
-      attachments
-    });
+    const patch = touched();
+    if ("title" in patch) patch.title = t.trim();
+    if ("body" in patch) patch.body = sanitizeMemoHtml(b.trim());
+    // 日付と時刻と通知はひと組（日付を消したら、通知も消す）
+    if ("date" in patch || "time" in patch || "remind" in patch) Object.assign(patch, { date, time, remind: date ? remind : null });
+    if (Object.keys(patch).length) onSave(memo.id, patch, baseRef.current);
     setEditing(false);
     setFull(false);
   };
@@ -7123,10 +7198,9 @@ function App() {
     const m = (parsed.memos || []).map(normalizeMemo);
     const f = (parsed.notebooks || []).map(normalizeFolder);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({
-        memos: m,
-        notebooks: f
-      }));
+      // 形を整えた結果が同じなら書かない（ほかのタブがいま書いている内容を、読んだときの内容で上書きしないように。v56）
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (dataPart(raw) !== packData(m, f)) localStorage.setItem(STORAGE_KEY, packData(m, f, seenOf(raw)));
     } catch (e) {}
     setMemos(m);
     setFolders(f);
@@ -7145,7 +7219,7 @@ function App() {
         const nextM = base.map(x => bodyById.has(x.id) ? { ...x, body: bodyById.get(x.id) } : x);
         const nextF = live.ok ? live.folders : f;
         skipPush.current = false;
-        persist(nextM, nextF);
+        persist(nextM, nextF, { base: { memos: base, folders: nextF } });
         gcAttachments(nextM);
         setToast({
           title: "本文の画像を整理しました",
@@ -7170,30 +7244,48 @@ function App() {
     // atomic: 保存できたときだけ画面に反映する（クリップの取り込みで使う）。
     // 保存に失敗したのに画面にだけ載ると、そのあとの操作が全部保存に失敗し、再読み込みで消える。
     const atomic = !!(opts && opts.atomic);
-    nextMemos = stamp ? stampUpdated(nextMemos, memos) : nextMemos;
-    nextFolders = stamp ? stampUpdated(nextFolders, rawFolders) : nextFolders;
+    // 何と比べて「変わった」とするか。画面の state ではなく、いま保存されている内容（v56。ほかのタブの変更が
+    // 画面に届く前だと、その分まで自分が変えたことになっていた）
+    const prev = stamp ? opts && opts.base || editBase() : null;
+    nextMemos = stamp ? stampUpdated(nextMemos, prev.memos) : nextMemos;
+    nextFolders = stamp ? stampUpdated(nextFolders, prev.folders) : nextFolders;
     if (!atomic) {
       setMemos(nextMemos);
       setFolders(nextFolders);
     }
     try {
-      const json = JSON.stringify({
-        memos: nextMemos,
-        notebooks: nextFolders
-      });
-      const changed = json !== localStorage.getItem(STORAGE_KEY);
-      localStorage.setItem(STORAGE_KEY, json);
+      const raw = localStorage.getItem(STORAGE_KEY);
+      const lost = ownEditsMissing(raw).length > 0;   // ほかのタブに上書きされた自分の変更を、ここで入れ直す
+      const changed = packData(nextMemos, nextFolders) !== dataPart(raw);
+      if (changed) {
+        // 書くのは、readLive（自分の変更を当て直した内容）を土台にしたもの。だから自分の変更は全部入っている。
+        // 控えるのは書けてから（書けなかった変更を、あとで当て直さないように）
+        const mine = ownEdits.slice(), n = ownSeq;
+        if (stamp) ownEditNote(prev, { memos: nextMemos, folders: nextFolders });
+        const seen = { ...seenOf(raw) };
+        delete seen[TAB_ID];
+        const others = Object.entries(seen).slice(-7);   // 古いタブの分は捨てる
+        try {
+          localStorage.setItem(STORAGE_KEY, packData(nextMemos, nextFolders, { ...Object.fromEntries(others), [TAB_ID]: ownSeq }));
+        } catch (e) {
+          ownEdits = mine;
+          ownSeq = n;
+          throw e;
+        }
+      }
+      unsavedRef.current = null;
       // 「まだ送っていない」の印（gdUnsent）。★中身を書いたあとに付ける（ほかのタブの送信が、印だけ新しく
       // 中身は古いまま読んで、送り終えたことにしないように）。同じ内容の保存では付けない（v55）
-      if (changed && (stamp || opts.unsent)) gdUnsentMark();
+      if (changed && (stamp || opts.unsent || lost)) gdUnsentMark();
       setUnsent(!!gdUnsent());
       if (atomic) {
         setMemos(nextMemos);
         setFolders(nextFolders);
       }
-      if (stamp) localRev.current++;
+      if (stamp || opts.push) localRev.current++;
       return true;
     } catch (e) {
+      if (!atomic) unsavedRef.current = { ok: true, memos: nextMemos, folders: nextFolders };
       setToast({
         title: "保存できませんでした",
         body: "保存容量の上限に達した可能性があります。本文の画像を減らすか小さくしてください。"
@@ -7201,8 +7293,25 @@ function App() {
       return false;
     }
   };
-  const saveMemos = next => persist(next, rawFolders);
-  /** いま保存されている内容を読む。
+  /** 保存できなかった内容（容量の上限など）。画面には出ているので、次の操作の土台にして、一緒に保存できるようにする */
+  const unsavedRef = useRef(null);
+  /** 操作の土台。★画面の state ではなく、いま保存されている内容（v56）。別のタブで足した・直した分が画面に届く前に
+   *  操作すると、古い一覧で上書きして消していた */
+  const editBase = () => {
+    if (unsavedRef.current) return unsavedRef.current;
+    const live = readLive();
+    return live.ok ? live : { ok: true, memos, folders: rawFolders };
+  };
+  const saveMemos = fn => {
+    const base = editBase();
+    return persist(fn(base.memos), base.folders, { base });
+  };
+  const saveMemo = (id, fn) => saveMemos(list => list.map(m => m.id === id ? fn(m) : m));
+  const saveFolders = fn => {
+    const base = editBase();
+    return persist(base.memos, fn(base.folders), { base });
+  };
+  /** いま保存されている内容を読む。ほかのタブに上書きされた自分の変更があれば、当て直したものを返す（v56。lost）。
    *  Driveへ送る中身は React の state ではなく必ずここから取る。state は
    *  レンダーごとのスナップショットなので、古いレンダーの関数（シェルからの
    *  命令を受けるリスナーは依存配列の都合で古いものを掴み続ける）から呼ばれると
@@ -7211,11 +7320,16 @@ function App() {
     try {
       const v = localStorage.getItem(STORAGE_KEY);
       const p = v ? JSON.parse(v) : null;
-      if (p && Array.isArray(p.memos)) return {
-        ok: true,
-        memos: p.memos.map(normalizeMemo),
-        folders: (p.notebooks || []).map(normalizeFolder)
-      };
+      if (p && Array.isArray(p.memos)) {
+        const live = {
+          ok: true,
+          memos: p.memos.map(normalizeMemo),
+          folders: (p.notebooks || []).map(normalizeFolder)
+        };
+        const miss = ownEditsMissing(v);
+        const mine = miss.length ? applyOwnEdits(live, miss) : null;
+        return mine ? { ok: true, lost: true, ...mine } : live;
+      }
     } catch (e) {}
     return { ok: false, memos: [], folders: [] };
   };
@@ -7226,13 +7340,13 @@ function App() {
   const persistRef = useRef(null);
   persistRef.current = persist;
   const updateLive = (id, fn) => {
-    const live = readLive();
+    const live = unsavedRef.current || readLive();
     if (!live.ok) return false;
     // 消されたメモ（ほかの端末での削除など）は書き戻さない。削除を取り消してしまわないように
     if (!live.memos.some(m => m.id === id)) return false;
-    return persistRef.current(live.memos.map(m => m.id === id ? fn(m) : m), live.folders);
+    return persistRef.current(live.memos.map(m => m.id === id ? fn(m) : m), live.folders, { base: live });
   };
-  /** アップロードが成功したあとに呼ぶ。送信できた項目にだけ「同期済み」の印を付ける。
+  /** Drive に載っていることを確かめた項目にだけ「同期済み」の印を付ける。
    *  印は「Driveに載った」という意味なので、送信前に付けてはいけない。送信前に
    *  付けると、送信に失敗したときに「同期済みなのにDriveに無い＝他端末で削除された」
    *  と誤判定して、まだ一度も送っていないメモを次の同期で消してしまう。
@@ -7281,19 +7395,9 @@ function App() {
       // 届いた値はすべて型を確かめてから使う。文字列のつもりの所に数値やオブジェクトが
       // 来ると、.trim() などで落ちて画面ごと消えていた（f:123 で真っ白になった）。
       const str = v => typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
-      let data = {
-        memos: [],
-        notebooks: []
-      };
-      try {
-        const v = localStorage.getItem(STORAGE_KEY);
-        if (v) {
-          const p = JSON.parse(v);
-          if (p) data = p;
-        }
-      } catch (e) {}
-      const curMemos = (data.memos || []).map(normalizeMemo);
-      let curFolders = (data.notebooks || []).map(normalizeFolder);
+      const data = readLive();
+      const curMemos = data.memos;
+      let curFolders = data.folders;
       // 保存が終わったことを Chrome拡張に知らせる。拡張はこの印を見て裏タブを
       // 閉じるので、印を立てるのは「Driveへ送り終えてから」にする。3秒デバウンス
       // 任せにすると、タブが先に閉じてタイマーごとキャンセルされ、クリップが
@@ -7426,7 +7530,7 @@ function App() {
       }
       // atomic: 保存できなかったときは画面にも載せない（載せると、そのあとの操作まで保存に
       // 失敗し続け、再読み込みでまとめて消える）
-      const saved = persist([normalizeMemo(memo), ...curMemos], curFolders, { atomic: true });
+      const saved = persist([normalizeMemo(memo), ...curMemos], curFolders, { atomic: true, base: data });
       // 保存自体に失敗したときは、成功の表示も保存済みの合図も出さない（取りこぼしが分かるように）。
       // 以前は直後の「追加しました」で失敗の知らせが上書きされ、消えたことに気づけなかった。
       // 拡張には「容量不足」と伝える（番号も覚えないので、減らしてから送り直せば保存される）。
@@ -7480,17 +7584,24 @@ function App() {
       gone.push(folderId);
     }
     tombstonesAdd(gone);
-    if (persistRef.current(ms, fs)) setToast({ title: "取り消しました", body: "" });
+    if (persistRef.current(ms, fs, { base: live })) setToast({ title: "取り消しました", body: "" });
   };
   useEffect(() => {
     const onStorage = e => {
       if (e.key === GD_UNSENT_KEY || e.key === null) setUnsent(!!gdUnsent());
       if (e.key !== STORAGE_KEY || !e.newValue) return;
-      try {
-        const data = JSON.parse(e.newValue);
-        setMemos((data.memos || []).map(normalizeMemo));
-        setFolders((data.notebooks || []).map(normalizeFolder));
-      } catch (err) {}
+      // 知らせに付いてくる中身（newValue）ではなく、いま保存されている内容を出す（v56）。2つのタブがほとんど同時に
+      // 書くと、もう上書きされた古い内容の知らせが、自分の保存のあとに届くことがある
+      const live = readLive();
+      if (!live.ok) return;
+      // ほかのタブの保存で消えた自分の変更を、当て直して保存する（Drive へも送る）
+      if (live.lost) {
+        persistRef.current(live.memos, live.folders, { stamp: false, unsent: true, push: true });
+        return;
+      }
+      unsavedRef.current = null;
+      setMemos(live.memos);
+      setFolders(live.folders);
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -7512,7 +7623,7 @@ function App() {
     const res = { ok: true, v: 1, folders: plan.list, moved: plan.moved, created: plan.created, removed: plan.removed.map(f => (f.name || "").trim()) };
     if (!plan.changed) return { res };   // 同じ内容が二度届いても、何も書かない
     // atomic: 保存できなかったときは画面にも載せない（クリップの取り込みと同じ）
-    if (!persistRef.current(plan.memos, plan.folders, { atomic: true })) {
+    if (!persistRef.current(plan.memos, plan.folders, { atomic: true, base: live })) {
       return { res: { ok: false, error: "保存できませんでした（保存容量の上限に達した可能性があります）" } };
     }
     if (plan.removed.length) {
@@ -7851,6 +7962,7 @@ function App() {
     }
     let remoteOk = true;   // 同期ファイルを読めたか（読めなかった回は、Drive上の添付を片付けない）
     let meta, upMemos, upFolders, mark;
+    let onDrive = [[], []];   // Drive から読んだ中身に入っていたメモとフォルダ
     for (let tries = 1; ; tries++) {
       let remote = null;
       // 送り残しがあるか分からない（gdUnsent が "?"）ときは、Drive が新しくなっていなくても中身を見比べる（v55）
@@ -7878,6 +7990,7 @@ function App() {
         const tombs = tombstonesMerge(remote.deleted);
         const remoteMemos = (remote.memos || []).map(normalizeMemo);
         const remoteFolders = (remote.notebooks || []).map(normalizeFolder);
+        onDrive = [remoteMemos, remoteFolders];
         // すでにメモのあるDriveへ初めてつなぐときは、触っていない見本のメモは持ち込まない
         if (!lastSync && remoteMemos.length) upMemos = upMemos.filter(m => !isUntouchedSeed(m));
         upMemos = mergeById(upMemos, remoteMemos, lastSync, tombs);
@@ -7919,9 +8032,12 @@ function App() {
     }
     // 通信の間に連携を解除されていたら、同期の印や連携の状態を戻さない
     if (!gdSyncInfo().linked) return;
-    // 送れたものに印を付けて保存しておく（次回、Driveに無ければ他端末での削除と判断できる）。
-    // 送信中に増えたメモには印を付けないので、それが次の同期で消えることもない。
-    commitSynced(upMemos, upFolders);
+    // 「同期済み」の印は、Drive から読んだ中身に本当に入っていたものにだけ付ける（v56。次回、Driveに無ければ
+    // 他端末での削除と判断できる）。以前は送れたものにも付けていたが、2台がほとんど同時に送ると、書く直前の確認を
+    // どちらも通ってしまい、あとから書いた方だけが残る。負けた方の新しいメモは「印があるのに Drive に無い」＝
+    // 他端末で消された、と誤解されて、その端末からも消えていた。印が無ければ、次の同期で送り直す。
+    // 他端末での削除は墓標で伝わるので、印が付くのが次に読んだときになっても困らない。
+    commitSynced(...onDrive);
     gdSetFile(id);
     gdSetSyncFile(id);
     gdSetSyncTime(meta.modifiedTime || new Date().toISOString());
@@ -8005,24 +8121,17 @@ function App() {
     // 墓標で削除を反映する（旧版は「リモートに同じidがあれば無条件で
     // リモート優先」だったため、この端末の編集が消えていた）
     // ここから下は await を挟まない（ローカルの最新を読んでから書き戻すまでに変更が割り込まない）
-    let localData = {
-      memos: [],
-      notebooks: []
-    };
     const mark = gdUnsentRaw();
-    try {
-      const v = localStorage.getItem(STORAGE_KEY);
-      if (v) localData = JSON.parse(v) || localData;
-    } catch (e) {}
+    const localData = readLive();
     const lastSync = loc.sync ? new Date(loc.sync).getTime() : 0;
     const tombs = tombstonesMerge(obj.deleted);
     const remoteMemos = (obj.memos || []).map(normalizeMemo);
     const remoteNbs = (obj.notebooks || []).map(normalizeFolder);
-    let localMemos = (localData.memos || []).map(normalizeMemo);
+    let localMemos = localData.memos;
     // すでにメモのあるDriveへ初めてつなぐときは、触っていない見本のメモは持ち込まない（gdPushOnce と同じ）
     if (!lastSync && remoteMemos.length) localMemos = localMemos.filter(m => !isUntouchedSeed(m));
     const mergedMemos = mergeById(localMemos, remoteMemos, lastSync, tombs);
-    const mergedNbs = mergeById((localData.notebooks || []).map(normalizeFolder), remoteNbs, lastSync, tombs);
+    const mergedNbs = mergeById(localData.folders, remoteNbs, lastSync, tombs);
     // マージ結果がDrive側と一致するなら書き戻す必要はない
     const same = itemSig({ m: mergedMemos, f: mergedNbs }) === itemSig({ m: remoteMemos, f: remoteNbs });
     skipPush.current = same;
@@ -8435,7 +8544,7 @@ function App() {
       pinned: false,
       createdAt: Date.now()
     };
-    persist([m, ...memos], rawFolders);
+    saveMemos(list => [m, ...list]);
     setFreshId(m.id);
     setTimeout(() => setFreshId(f => f === m.id ? null : f), 1400);
     setNt("");
@@ -8454,23 +8563,29 @@ function App() {
     bodyClosed.current = false;
     inputRef.current && inputRef.current.focus();
   };
-  const save = (id, patch) => saveMemos(memos.map(m => m.id === id ? {
-    ...m,
-    ...patch
-  } : m));
-  const toggleDone = id => saveMemos(memos.map(m => m.id === id ? {
-    ...m,
-    done: !m.done
-  } : m));
+  /** カードの編集の保存。patch は触った欄だけ、base は編集を開いたときのメモ（v56）。開いている間にほかのタブや端末で
+   *  変わった欄は、そのまま残す（以前は全部の欄を開いたときの内容で書いていて、別のタブで直した本文が消えた） */
+  const save = (id, patch, base) => {
+    const cur = editBase().memos.find(m => m.id === id);
+    const p = { ...patch };
+    if (cur && base) {
+      const moved = k => JSON.stringify(cur[k] ?? null) !== JSON.stringify(base[k] ?? null);
+      for (const k of ["tags", "links", "attachments"]) if (k in p && moved(k)) p[k] = mergeList3(base[k], p[k], cur[k]);
+      if ("body" in p && moved("body") && p.body !== cur.body &&
+          !window.confirm("編集している間に、このメモの本文がほかの画面か端末で書き換えられました。\n\nOK … いま書いた本文で保存する（ほかで書いた本文は消えます）\nキャンセル … 両方を残す（いま書いた本文の下に、ほかで書いた本文を続けます）")) {
+        const html = x => looksLikeHtmlKn(x) ? x : noteEsc(unescapeKn(x)).replace(/\n/g, "<br>");
+        p.body = sanitizeMemoHtml(html(p.body) + "<p>── ほかで書いた本文 ──</p>" + html(cur.body));
+      }
+    }
+    return saveMemo(id, m => ({ ...m, ...p }));
+  };
+  const toggleDone = id => saveMemo(id, m => ({ ...m, done: !m.done }));
   // 復習: 覚えた / まだ / あとで
-  const reviewMemo = (id, result) => saveMemos(memos.map(m => m.id === id ? srsReview(m, result) : m));
+  const reviewMemo = (id, result) => saveMemo(id, m => srsReview(m, result));
   // 復習に入れる（すぐ対象にせず、既定の間隔をあけてから出す）
-  const startReviewFor = id => saveMemos(memos.map(m => m.id === id ? srsStart(m, null, 0) : m));
-  const stopReviewFor = id => saveMemos(memos.map(m => m.id === id ? { ...m, srs: null } : m));
-  const pin = id => saveMemos(memos.map(m => m.id === id ? {
-    ...m,
-    pinned: !m.pinned
-  } : m));
+  const startReviewFor = id => saveMemo(id, m => srsStart(m, null, 0));
+  const stopReviewFor = id => saveMemo(id, m => ({ ...m, srs: null }));
+  const pin = id => saveMemo(id, m => ({ ...m, pinned: !m.pinned }));
   const del = id => {
     const target = memos.find(m => m.id === id);
     let name = target && target.title || "このメモ";
@@ -8480,33 +8595,28 @@ function App() {
     // 予定の番号はメモと一緒に消えるので、いま消さないとアプリからは消せなくなる。どうするかは選んでもらう（v55）
     const evToo = !!eid && window.confirm(`Googleカレンダーに登録した「${name}」の予定も消しますか？\n\nOK … 予定も消す\nキャンセル … 予定はカレンダーに残す（メモは削除します）`);
     tombstonesAdd(id); // 他の端末にも削除を伝える
-    saveMemos(memos.filter(m => m.id !== id));
+    saveMemos(list => list.filter(m => m.id !== id));
     // 押したその場で頼むので、ログインが切れていればログイン画面も出せる
     if (evToo) calRun(tk => gcalDelete(tk, eid)).then(
       () => setToast({ title: "メモとカレンダーの予定を削除しました", body: "" }),
       () => setToast({ title: "カレンダーの予定が残っています", body: `メモは削除しましたが、予定「${name}」を消せませんでした。Googleカレンダーを開いて消してください。` }));
   };
-  const applyTag = (id, tag) => saveMemos(memos.map(m => m.id === id ? {
-    ...m,
-    tags: [...new Set([...(m.tags || []), tag])]
-  } : m));
-  const applyAllTags = map => saveMemos(memos.map(m => map[m.id] ? {
+  const applyTag = (id, tag) => saveMemo(id, m => ({ ...m, tags: [...new Set([...(m.tags || []), tag])] }));
+  const applyAllTags = map => saveMemos(list => list.map(m => map[m.id] ? {
     ...m,
     tags: [...new Set([...(m.tags || []), ...map[m.id]])]
   } : m));
   const createFolder = (name, parentId) => {
-    // 土台は保存されている内容（Recall からの分類合わせなど、画面の描き直しより先に保存された変更を消さない）
-    const live = readLive();
-    const curM = live.ok ? live.memos : memos, curF = live.ok ? live.folders : rawFolders;
+    const base = editBase();
     const f = {
       id: uid(),
       name: (name || "新しいフォルダ").trim() || "新しいフォルダ",
-      color: NB_COLORS[curF.length % NB_COLORS.length],
+      color: NB_COLORS[base.folders.length % NB_COLORS.length],
       parentId: parentId ?? null,
       pinned: false,
       createdAt: Date.now()
     };
-    persist(curM, [...curF, f]);
+    persist(base.memos, [...base.folders, f], { base });
     return f;
   };
   const addRoot = name => {
@@ -8518,55 +8628,52 @@ function App() {
     createFolder(name, parentId);
     setExpanded(s => new Set(s).add(parentId));
   };
-  const renameFolder = (id, name) => persist(memos, rawFolders.map(f => f.id === id ? {
-    ...f,
-    name
-  } : f));
-  const togglePinFolder = id => persist(memos, rawFolders.map(f => f.id === id ? {
-    ...f,
-    pinned: !f.pinned
-  } : f));
+  const renameFolder = (id, name) => saveFolders(list => list.map(f => f.id === id ? { ...f, name } : f));
+  const togglePinFolder = id => saveFolders(list => list.map(f => f.id === id ? { ...f, pinned: !f.pinned } : f));
   const moveFolder = (id, target) => {
     if (target === id) return;
     if (target != null && descendantsOf(id).includes(target)) return;
     // 見えている形（folders）を土台にする。保存されている輪のまま動かすと、別の輪ができる
-    persist(memos, folders.map(f => f.id === id ? {
+    saveFolders(list => foldersShown(list).map(f => f.id === id ? {
       ...f,
       parentId: target
     } : f));
   };
   const createGroup = (name, ids) => {
     // 同じ名前のフォルダがあれば、そこへ入れる（以前は同じ名前のフォルダがもう1つできた。v55）
-    const have = findFolderByName(rawFolders, name);
+    const base = editBase();
+    const have = findFolderByName(base.folders, name);
     const f = have || {
       id: uid(),
       name: name.trim() || "新しいフォルダ",
-      color: NB_COLORS[rawFolders.length % NB_COLORS.length],
+      color: NB_COLORS[base.folders.length % NB_COLORS.length],
       parentId: null,
       pinned: false,
       createdAt: Date.now()
     };
-    persist(memos.map(m => ids.includes(m.id) ? {
+    persist(base.memos.map(m => ids.includes(m.id) ? {
       ...m,
       notebookId: f.id
-    } : m), have ? rawFolders : [...rawFolders, f]);
+    } : m), have ? base.folders : [...base.folders, f], { base });
   };
   const deleteFolder = id => {
-    const target = folders.find(f => f.id === id);
+    const base = editBase();
+    const shown = foldersShown(base.folders);
+    const target = shown.find(f => f.id === id);
     if (!target) return;
     const np = target.parentId ?? null;
-    const nextFolders = folders.filter(f => f.id !== id).map(f => f.parentId === id ? {
+    const nextFolders = shown.filter(f => f.id !== id).map(f => f.parentId === id ? {
       ...f,
       parentId: np
     } : f);
-    const nextMemos = memos.map(m => m.notebookId === id ? {
+    const nextMemos = base.memos.map(m => m.notebookId === id ? {
       ...m,
       notebookId: np
     } : m);
     // 墓標を残す。残さないと、次の同期で「リモートにあってローカルに無いもの」＝
     // 新規、と判断されて削除したフォルダが何度でも復活する（メモ側は既に残している）
     tombstonesAdd(id);
-    persist(nextMemos, nextFolders);
+    persist(nextMemos, nextFolders, { base });
     if (activeFolder === id) setActiveFolder(np);
   };
   const toggleExpand = id => setExpanded(s => {
@@ -8813,7 +8920,7 @@ function App() {
     const live = readLive();
     if (!live.ok) return false;
     const at = Date.now();
-    return persistRef.current(live.memos.map(m => ordOf.has(m.id) ? { ...m, ord: ordOf.get(m.id), ordAt: at } : m), live.folders);
+    return persistRef.current(live.memos.map(m => ordOf.has(m.id) ? { ...m, ord: ordOf.get(m.id), ordAt: at } : m), live.folders, { base: live });
   };
   const moveRef = useRef(null);
   moveRef.current = moveInOrder;
@@ -8935,8 +9042,7 @@ function App() {
       pinned: false,
       createdAt: Date.now()
     });
-    const live = readLive();
-    persist([m, ...(live.ok ? live.memos : memos)], live.ok ? live.folders : rawFolders);
+    saveMemos(list => [m, ...list]);
     setNoteSel({ f: noteSel.f, p: m.id });
     setNoteFresh(m.id);
   };
