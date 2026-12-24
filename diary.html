@@ -371,6 +371,25 @@ body{ font-family:"Zen Kaku Gothic New","Hiragino Kaku Gothic ProN","Yu Gothic",
 .kn-cal-h{ font-size:12px; font-weight:700; color:#7a6f5e; margin:6px 2px; font-family:"Shippori Mincho",serif; }
 .kn-cal-item{ display:block; width:100%; text-align:left; border:1px solid var(--color-border); background:#fff; color:#2c2620; border-radius:9px; padding:8px 11px; margin:5px 0; font-size:13px; cursor:pointer; font-family:inherit; }
 .kn-cal-item:hover{ border-color:#c0463c; }
+.kn-cal-more{ display:block; width:100%; border:1px dashed var(--color-border); background:none; color:#7a6f5e; border-radius:9px; padding:8px 11px; margin:5px 0; font-size:12px; cursor:pointer; font-family:inherit; }
+.day-plan{ flex:none; margin:10px 16px 0; padding:8px 11px; background:var(--color-bg-1,#f6efdf); border:1px solid var(--color-border); border-radius:10px; font-size:12px; }
+.day-plan.alone{ margin:0 16px 20px; }
+.dp-h .dp-t{ display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 8px; width:100%; border:none; background:none; padding:2px 0; font:inherit; font-weight:700; color:var(--color-text-secondary); text-align:left; cursor:pointer; }
+.dp-sum{ font-weight:400; font-size:11px; }
+.dp-caret{ margin-left:auto; transition:transform .15s; }
+.day-plan.closed .dp-caret{ transform:rotate(-90deg); }
+.day-plan.closed .dp-body{ display:none; }
+.dp-g{ display:flex; gap:8px; margin-top:7px; align-items:flex-start; }
+.dp-l{ flex:none; width:8.8em; padding-top:5px; font-size:11px; font-weight:700; color:var(--color-text-secondary); }
+.dp-row{ display:flex; flex-wrap:wrap; gap:5px; min-width:0; }
+.dp-i,.dp-more{ border:1px solid var(--color-border); background:#fff; color:#2c2620; border-radius:999px; padding:5px 10px; font-size:12px; font-family:inherit; cursor:pointer; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.dp-i:hover,.dp-more:hover{ border-color:#c0463c; color:#c0463c; }
+.dp-more{ border-style:dashed; }
+.dp-foot{ display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:8px; font-size:11px; color:var(--color-text-secondary); }
+.dp-all{ border:none; background:#c0463c; color:#fdf1e6; border-radius:999px; padding:6px 12px; font-size:11.5px; font-weight:700; font-family:inherit; cursor:pointer; }
+/* PCでは右の欄の高さが画面で決まっている。予定の多い日・低い画面でも本文が潰れないようにする（足りなければ欄ごとスクロール） */
+@media (min-width: 768px){ .day-plan:not(.alone) .dp-body{ max-height:26vh; overflow-y:auto; } #editorSection:has(> .day-plan){ overflow-y:auto; } #editorSection > .day-plan ~ .editor-content{ flex-shrink:0; min-height:200px; } }
+@media (max-width: 767px){ .day-plan{ margin:8px 10px 0; } .dp-g{ flex-direction:column; align-items:stretch; gap:3px; } .dp-l{ width:auto; padding-top:0; } .dp-i,.dp-more{ padding:7px 11px; } .dp-all{ padding:8px 14px; } }
 .kn-cal-item b{ color:#c0463c; font-weight:700; margin-right:6px; }
 </style>
 <!-- Googleの認証とDriveの通信は全アプリ共通の sync.js（NKSync.drive）を使う。読み込んだだけでは何もしない -->
@@ -1364,7 +1383,7 @@ function showMergedInEditor() {
     }
   }
   const di = document.getElementById('editorDate');
-  if (di && !dateTyping && di.value !== currentEntry.date) { di.value = currentEntry.date; selectedDate = currentEntry.date; }
+  if (di && !dateTyping && di.value !== currentEntry.date) { di.value = currentEntry.date; selectedDate = currentEntry.date; renderDayPlan(); }
   const td = document.getElementById('tagsDisplay');
   if (td && td.dataset.tags !== JSON.stringify(currentEntry.tags || [])) renderTags();
   if (!isDirty) { lastSavedAt = currentEntry.updatedAt ? new Date(currentEntry.updatedAt).toLocaleTimeString('ja-JP') : null; updateSaveStatus(); }
@@ -1820,7 +1839,9 @@ window.addEventListener('beforeunload', (e) => {
                 const b = document.querySelector('#editorSection .empty-write');
                 if (b && window.matchMedia && window.matchMedia('(max-width: 767px)').matches) {
                     const r = b.getBoundingClientRect();
-                    if (r.bottom > window.innerHeight || r.top < 0) b.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    // 「この日の予定と実績」が下に続くときは、それも見えるように本文の欄の先頭へ（v58。日記のある日と同じ）
+                    if (document.getElementById('dayPlan')) document.getElementById('editorSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    else if (r.bottom > window.innerHeight || r.top < 0) b.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                 }
             } catch (e) {}
         }
@@ -2033,6 +2054,156 @@ window.addEventListener('beforeunload', (e) => {
             } catch (e) {}
         }
 
+/* ── この日の予定と実績（v58）──────────────────────────────
+   日付を開くと、タスク・気になり帳・くつろぎ・暗室から、その日に予定していたこと・終えたこと・できなかったこと・
+   練習を並べる。押すと本文に入る。読むのはこの端末にある分だけで、書き換えはしない。
+   ほかの端末の分は、入口（index.html）に頼んで各アプリを裏で開いてもらい、その同期で届く（storage で描き直す）。 */
+const PLAN_KEYS = ['tasks:v1', 'kininari:data:v2', 'autogenic:v1', 'image-streaming:v1'];
+const PLAN_MAX = 12;          // 1つの欄に出す数。多い日は「ほか◯件」にまとめる
+let planCache = null;         // 読んだ中身（気になり帳は大きいので、続けて描くときに読み直さない）
+let planAllDate = null;       // 「ほか◯件」を開いた日
+let planLines = [];           // いま出している行の文（ボタンの番号で引く）
+const PLAN_FOLD_KEY = 'diary:dayPlanClosed';
+function planLoad() {
+  if (planCache && Date.now() - planCache.at < 500) return planCache;
+  const read = key => { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } };
+  const arr = v => Array.isArray(v) ? v : [];
+  const isDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+  const thing = (o, app, done) => ({
+    app, title: String(o.title == null ? '' : o.title).replace(/\s+/g, ' ').trim().slice(0, 120) || '(無題)',
+    date: isDate(o.date) ? o.date : '', time: typeof o.time === 'string' ? o.time : '',
+    was: arr(o.was).filter(isDate), done, doneAt: done && Number(o.doneAt) > 0 ? Number(o.doneAt) : 0
+  });
+  const obj = o => o && typeof o === 'object';
+  const t = read('tasks:v1') || {}, k = read('kininari:data:v2') || {};
+  planCache = {
+    at: Date.now(),
+    things: [].concat(
+      arr(t.items).filter(obj).map(o => thing(o, 'tasks', !!o.done)),
+      arr(t.log).filter(obj).map(o => thing(o, 'tasks', true)),      // 半年より前に終えたタスクの記録
+      arr(k.memos).filter(obj).map(o => thing(o, 'kininari', !!o.done))),
+    practice: [['くつろぎ', read('autogenic:v1')], ['暗室', read('image-streaming:v1')]]
+      .map(([name, list]) => ({ name, recs: arr(list).filter(r => obj(r) && isDate(r.date) && Number(r.sec) > 0) }))
+  };
+  return planCache;
+}
+/** その日の分を、出す欄ごとに分ける。返り値: [{label, lines:[文]}]（空の欄は入れない） */
+function planOf(ds) {
+  const { things, practice } = planLoad(), today = localDateStr();
+  const md = d => (d.slice(0, 4) === ds.slice(0, 4) ? '' : Number(d.slice(0, 4)) + '/') + Number(d.slice(5, 7)) + '/' + Number(d.slice(8, 10));
+  const done = [], missed = [], todo = [];
+  things.forEach(x => {
+    const doneDay = x.doneAt ? localDateStr(new Date(x.doneAt)) : '';
+    if (doneDay === ds) {
+      const at = new Date(x.doneAt), first = x.was[0] || x.date;   // 延ばしたものは、はじめの予定日
+      done.push({ k: x.doneAt, s: `✓ ${at.getHours()}:${String(at.getMinutes()).padStart(2, '0')} ${x.title}${first && first !== ds ? `（予定 ${md(first)}）` : ''}` });
+      return;
+    }
+    if (x.date !== ds && !x.was.includes(ds)) return;
+    const at = x.time && x.date === ds ? x.time.padStart(5, '0') : '99', clock = at === '99' ? '' : x.time + ' ';
+    if (x.done && (!doneDay || doneDay < ds)) done.push({ k: 0, s: `✓ ${x.title}${doneDay ? `（${md(doneDay)}に完了）` : ''}` });
+    else if (x.done) missed.push({ k: at, s: `・${clock}${x.title}（${md(doneDay)}に完了）` });
+    else if (x.date !== ds) missed.push({ k: at, s: `・${x.title}（${x.date ? md(x.date) + 'に変更' : '予定日なしに変更'}）` });
+    else if (ds < today) missed.push({ k: at, s: `・${clock}${x.title}（できなかった）` });
+    else todo.push({ k: at, s: `□ ${clock}${x.title}` });
+  });
+  const did = [];
+  practice.forEach(({ name, recs }) => {
+    const mine = recs.filter(r => r.date === ds);
+    if (mine.length) did.push({ k: 0, s: `🌙 ${name} ${Math.max(1, Math.round(mine.reduce((a, r) => a + Number(r.sec), 0) / 60))}分${mine.length > 1 ? `（${mine.length}回）` : ''}` });
+  });
+  const tidy = list => [...new Set(list.sort((a, b) => a.k < b.k ? -1 : a.k > b.k ? 1 : 0).map(o => o.s))];
+  return [
+    { label: '終えたこと', lines: tidy(done) },
+    { label: ds < today ? 'できなかったこと' : '日を変えたこと', lines: tidy(missed) },
+    { label: ds === today ? 'まだのこと' : '予定', lines: tidy(todo) },
+    { label: '練習', lines: tidy(did) }
+  ].filter(g => g.lines.length);
+}
+/** いま開いている日（日記のある日・「この日に書く」を出している日）の欄を描く。無ければ消す */
+function renderDayPlan() {
+  const old = document.getElementById('dayPlan');
+  const bar = document.getElementById('rteBar'), empty = document.querySelector('#editorSection .empty-write');
+  const ds = appLocked ? null : currentEntry && bar ? currentEntry.date : empty ? newEntryDefaultDate : null;
+  if (!ds || !/^\d{4}-\d{2}-\d{2}$/.test(ds)) { if (old) old.remove(); return; }
+  planAskOthers();
+  const groups = planOf(ds);
+  if (!groups.length) { if (old) old.remove(); return; }
+  let closed = false;
+  try { closed = localStorage.getItem(PLAN_FOLD_KEY) === '1'; } catch (e) {}
+  planLines = [];
+  const chip = s => `<button type="button" class="dp-i" data-i="${planLines.push(s) - 1}" title="${escapeHtml(s)}">${escapeHtml(s)}</button>`;
+  const body = groups.map(g => {
+    const all = planAllDate === ds || g.lines.length <= PLAN_MAX + 1;
+    const row = (all ? g.lines : g.lines.slice(0, PLAN_MAX)).map(chip).join('');
+    return `<div class="dp-g"><span class="dp-l">${g.label}</span><div class="dp-row">${row}${all ? '' : `<button type="button" class="dp-more">ほか${g.lines.length - PLAN_MAX}件</button>`}</div></div>`;
+  }).join('');
+  const el = old || document.createElement('div');
+  el.id = 'dayPlan'; el.className = 'day-plan' + (closed ? ' closed' : '') + (currentEntry ? '' : ' alone');
+  el.dataset.date = ds;
+  el.innerHTML = `<div class="dp-h"><button type="button" class="dp-t" aria-expanded="${!closed}">📋 この日の予定と実績<span class="dp-sum">${groups.map(g => `${g.label} ${g.lines.length}`).join('・')}</span><span class="dp-caret">▾</span></button></div>`
+    + `<div class="dp-body">${body}<div class="dp-foot"><span>押すと${currentEntry ? '本文' : 'この日の日記'}に入ります</span><button type="button" class="dp-all">まとめて書く</button></div></div>`;
+  if (!old) {
+    // 本文のカーソルを外さない（外れると、押した行が本文の最後に入ってしまう）
+    el.addEventListener('mousedown', e => e.preventDefault());
+    el.addEventListener('click', e => {
+      const b = e.target.closest('button'); if (!b) return;
+      const d = el.dataset.date;
+      if (b.classList.contains('dp-t')) {
+        const c = !el.classList.contains('closed');
+        try { localStorage.setItem(PLAN_FOLD_KEY, c ? '1' : '0'); } catch (err) {}
+        el.classList.toggle('closed', c); b.setAttribute('aria-expanded', String(!c));
+      } else if (b.classList.contains('dp-more')) { planAllDate = d; renderDayPlan(); }
+      else if (b.classList.contains('dp-all')) writeDayPlan(d, planOf(d).flatMap(g => g.lines));
+      else if (b.dataset.i) writeDayPlan(d, [planLines[Number(b.dataset.i)]]);
+    });
+  }
+  const parent = currentEntry ? bar.parentNode : document.getElementById('editorSection');
+  if (el.parentNode !== parent) parent.insertBefore(el, currentEntry ? bar : null);
+}
+/** 行を本文に入れる。日記の無い日なら、その日の日記を作ってから。もう書いてある行は入れない */
+async function writeDayPlan(ds, lines) {
+  if (!currentEntry || currentEntry.date !== ds) {
+    if (!(await writeOnDate(ds)) || !currentEntry || currentEntry.date !== ds) return;
+  }
+  const editor = rteEditor(); if (!editor) return;
+  const has = new Set(editor.innerText.split('\n').map(t => t.replace(/\s+/g, ' ').trim()));
+  const add = lines.filter(t => t && !has.has(t));
+  if (!add.length) { showToast('もう本文に書いてあります'); return; }
+  rteRecord(editor, 'cmd');
+  if (!editor.textContent.trim() && !editor.querySelector('img,table,hr,li,.dy-file')) editor.innerHTML = '';
+  // 入れる所は、本文のカーソルの位置。無ければ最後。スマホでキーボードが出ないように、ここでは本文を選び直さない
+  const sel = window.getSelection(), focused = document.activeElement === editor;
+  let r = sel && sel.rangeCount && editor.contains(sel.getRangeAt(0).endContainer) ? sel.getRangeAt(0).cloneRange()
+    : rteLastRange && editor.contains(rteLastRange.endContainer) ? rteLastRange.cloneRange() : null;
+  if (!r) { r = document.createRange(); r.selectNodeContents(editor); }
+  r.collapse(false);
+  // 箇条書き・表・見出し・カードの途中には割り込まず、その下に入れる
+  const at = r.endContainer.nodeType === 1 ? r.endContainer : r.endContainer.parentNode;
+  let block = null;
+  for (let n = at; n && n !== editor; n = n.parentNode) if (/^(UL|OL|TABLE|H[1-6]|BLOCKQUOTE|DIV|P)$/.test(n.tagName) || n.getAttribute('contenteditable') === 'false') block = n;
+  if (block) r.setStartAfter(block);
+  r.collapse(true);
+  const box = document.createElement('template');
+  box.innerHTML = add.map(t => `<div>${escapeHtml(t)}</div>`).join('');
+  const last = box.content.lastChild;
+  r.insertNode(box.content);
+  r.selectNodeContents(last); r.collapse(false);
+  rteLastRange = r.cloneRange();
+  if (focused) rteSetSelection(r);
+  syncEditorContent();
+  if (add.length > 1) showToast(`${add.length}行を本文に入れました`, 'success');
+}
+/** 入口に、まだ開いていないアプリを裏で開いてもらう（ほかの端末で終えたタスクなどが届くように） */
+function planAskOthers() {
+  try { if (window.top !== window.self) parent.postMessage({ nkWantPlan: true }, location.origin); } catch (e) {}
+}
+window.addEventListener('storage', e => {
+  if (e.key !== null && !PLAN_KEYS.includes(e.key)) return;
+  planCache = null;
+  try { renderDayPlan(); } catch (err) {}
+});
+
 // クリップボードに画像が入っているか（スクリーンショットの貼り付け判定）
 function clipboardHasImage(cd) {
   const isImg = o => !!(o && /^image\//i.test(o.type || ''));
@@ -2090,6 +2261,7 @@ function renderEditor() {
       section.innerHTML = `<div class="empty-state"><div class="empty-state-icon">📝</div><p><span class="only-wide">「✏ 今日を書く」</span><span class="only-narrow">右下の「＋」</span>で、今日の日記を書きはじめられます</p><p class="empty-sub">カレンダーの日付を押すと、その日の日記を開けます</p></div>`;
     }
     rteHistReset();
+    renderDayPlan();
     return;
   }
 
@@ -2219,6 +2391,7 @@ function renderEditor() {
     await saveEntry(true);
     renderCalendar();
     renderEntriesList();
+    renderDayPlan();
   };
 
   const editor = document.getElementById('contentEditor');
@@ -2233,6 +2406,7 @@ function renderEditor() {
   // 古い blob: URL は関数の先頭で捨てている。いまの本文の画像を出す
   hydrateImages(editor);
   hydrateFiles(editor);
+  renderDayPlan();
 
   /* 本文のリンクの扱い。
      ふつうに押したときは「開かない」だけにして、カーソルは既定どおり置く。
@@ -7258,27 +7432,34 @@ window.addEventListener('message', (e) => {
 <script>
 (function(){
   function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
-  function knData(){ try{ var d=JSON.parse(localStorage.getItem('kininari:data:v2')||'{}'); return Array.isArray(d.memos)?d.memos:[]; }catch(e){ return []; } }
+  var MONTH_MAX=8, knAllMonth='';
   function knOverlay(){
     var cont=document.getElementById('calendarDays'); if(!cont) return;
-    var memos=knData(); var byDate={};
-    memos.forEach(function(m){ if(m && m.date && !m.done){ (byDate[m.date]=byDate[m.date]||[]).push(m); } });
+    // 気になり帳の日付つきのメモと、タスク（v58）。まだ終えていないもの
+    var byDate={};
+    planLoad().things.forEach(function(m){ if(m.date && !m.done){ (byDate[m.date]=byDate[m.date]||[]).push(m); } });
     var month=[];
     var cells=cont.querySelectorAll('.calendar-day');
     Array.prototype.forEach.call(cells,function(cell){
       var oc=cell.getAttribute('onclick')||''; var mm=oc.match(/selectDate\('(\d{4}-\d{2}-\d{2})'\)/); if(!mm) return;
       var ds=mm[1]; var ts=byDate[ds]; if(ts&&ts.length){
         cell.classList.add('kn-has-task');
-        if(!cell.querySelector('.kn-task-dot')){ var dot=document.createElement('span'); dot.className='kn-task-dot'; dot.title=ts.map(function(t){return t.title||'(無題)';}).join('\n'); cell.appendChild(dot); }
-        ts.forEach(function(t){ month.push({date:ds,title:t.title||'(無題)'}); });
+        if(!cell.querySelector('.kn-task-dot')){ var dot=document.createElement('span'); dot.className='kn-task-dot'; dot.title=ts.map(function(t){return t.title;}).join('\n'); cell.appendChild(dot); }
+        ts.forEach(function(t){ month.push({date:ds,title:t.title,app:t.app}); });
       }
     });
     var host=document.getElementById('kn-cal-tasks');
     if(!host){ host=document.createElement('div'); host.id='kn-cal-tasks'; var cv=document.getElementById('calendarView'); if(cv){ cv.appendChild(host); } else { cont.parentNode.appendChild(host); } }
     month.sort(function(a,b){ return a.date.localeCompare(b.date); });
     if(!month.length){ host.innerHTML=''; return; }
-    host.innerHTML='<div class="kn-cal-h">📝 今月の気になり帳タスク</div>'+month.map(function(t){ return '<button type="button" class="kn-cal-item" data-knd="'+t.date+'"><b>'+esc(t.date.slice(5).replace('-','/'))+'</b>'+esc(t.title)+'</button>'; }).join('');
-    Array.prototype.forEach.call(host.querySelectorAll('.kn-cal-item'),function(b){ b.addEventListener('click',function(){ try{ window.parent.postMessage({knTab:'kininari'},'*'); }catch(e){} }); });
+    // タスクも入って長くなりうるので、多い月ははじめの8件だけ（押すと、その月は全部）
+    var ym=cont.querySelector('.calendar-day[onclick]'); ym=ym?ym.getAttribute('onclick').slice(12,19):'';
+    var rest=knAllMonth===ym||month.length<=MONTH_MAX+1?0:month.length-MONTH_MAX;
+    if(rest) month=month.slice(0,MONTH_MAX);
+    host.innerHTML='<div class="kn-cal-h">📝 今月の予定（タスク・気になり帳）</div>'+month.map(function(t){ return '<button type="button" class="kn-cal-item" data-app="'+t.app+'" data-knd="'+t.date+'"><b>'+esc(t.date.slice(5).replace('-','/'))+'</b>'+esc(t.title)+'</button>'; }).join('')
+      +(rest?'<button type="button" class="kn-cal-more">ほか'+rest+'件を見る</button>':'');
+    if(rest) host.querySelector('.kn-cal-more').addEventListener('click',function(){ knAllMonth=ym; knOverlay(); });
+    Array.prototype.forEach.call(host.querySelectorAll('.kn-cal-item'),function(b){ b.addEventListener('click',function(){ try{ window.parent.postMessage({knTab:b.getAttribute('data-app')},'*'); }catch(e){} }); });
   }
   function wrap(){
     if(typeof window.renderCalendar!=='function'){ return false; }
@@ -7287,7 +7468,7 @@ window.addEventListener('message', (e) => {
     w.__knWrapped=true; window.renderCalendar=w; return true;
   }
   function start(){ if(wrap()){ try{ window.renderCalendar(); }catch(e){} } else { setTimeout(start,150); } }
-  window.addEventListener('storage',function(e){ if(e.key==='kininari:data:v2'){ try{ window.renderCalendar(); }catch(_){}} });
+  window.addEventListener('storage',function(e){ if(e.key==='kininari:data:v2'||e.key==='tasks:v1'){ try{ window.renderCalendar(); }catch(_){}} });
   start();
 })();
 </script>

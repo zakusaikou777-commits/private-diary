@@ -815,7 +815,24 @@ function normalizeMemo(m) {
   if (typeof m.ord === "number" && Number.isFinite(m.ord)) o.ord = m.ord;else delete o.ord;
   // 並べた時刻（並びだけを中身とは別にマージするため。v53）
   if (typeof m.ordAt === "number" && Number.isFinite(m.ordAt)) o.ordAt = m.ordAt;else delete o.ordAt;
+  // 済んだ日時（v58）。前の版で完了にしたものには無い（いつ済んだか分からないので、作らない）
+  if (o.done && typeof m.doneAt === "number" && Number.isFinite(m.doneAt) && m.doneAt > 0) o.doneAt = m.doneAt;else delete o.doneAt;
   return o;
+}
+/** 完了／未完了を切り替える。済んだ日時を覚えておき、カードと日記の「この日の予定と実績」に出す（v58） */
+function flipDone(m) {
+  const o = { ...m, done: !m.done };
+  if (o.done) o.doneAt = Date.now();else delete o.doneAt;
+  return o;
+}
+/** 済んだ日（12/26。去年より前は 2025/12/26） */
+function doneDayLabel(ms) {
+  const d = new Date(ms);
+  return (d.getFullYear() === new Date().getFullYear() ? "" : d.getFullYear() + "/") + (d.getMonth() + 1) + "/" + d.getDate();
+}
+function doneTitle(ms) {
+  const d = new Date(ms);
+  return "済んだ日時: " + d.getFullYear() + "/" + (d.getMonth() + 1) + "/" + d.getDate() + " " + d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0");
 }
 /** 「自分で並べた順」の並びの値（小さいほど上）。まだ並べていないメモは、新しいものほど上に来るよう
  *  作った時刻から決める（あとから書いたメモは、並べた一覧のいちばん上に入る） */
@@ -3225,7 +3242,10 @@ function MemoCard({
     "aria-label": "\u30D4\u30F3"
   }, React.createElement(PinIcon, null))), React.createElement("div", {
     className: "title" + (full ? "" : " clip")
-  }, memo.title),
+  }, memo.title), memo.done && memo.doneAt && React.createElement("div", {
+    className: "done-day",
+    title: doneTitle(memo.doneAt)
+  }, "✓ ", doneDayLabel(memo.doneAt), " に済み"),
   // 一覧では本文を全部は出さない。長いメモが何件も並ぶと、ほかのメモが
   // 見えなくなるうえ、全文のHTMLをカードの数だけ描くので重くなる。
   // 押せば全画面で全部読めるので、ここは冒頭の数行だけでよい。
@@ -6398,7 +6418,7 @@ const NotePage = React.memo(function NotePage({ memo, folders, flatFolders, allT
         onClick: () => setDet(v => !v)
       }, React.createElement("span", { className: "dot" }), memo.category),
       memo.pinned && React.createElement("span", { className: "pinmark", title: "ピン留め" }, React.createElement(PinIcon, null)),
-      memo.done && React.createElement("span", { className: "np-chip flat" }, "完了"),
+      memo.done && React.createElement("span", { className: "np-chip flat", title: memo.doneAt ? doneTitle(memo.doneAt) : undefined }, memo.doneAt ? "✓ " + doneDayLabel(memo.doneAt) + " に済み" : "完了"),
       memo.srs ? React.createElement("span", {
         className: "srs-chip" + (due ? " due" : "") + (memo.srs.st === SRS_ST.DONE ? " done" : ""),
         title: "復習 " + (memo.srs.rv || 0) + "回"
@@ -8579,7 +8599,7 @@ function App() {
     }
     return saveMemo(id, m => ({ ...m, ...p }));
   };
-  const toggleDone = id => saveMemo(id, m => ({ ...m, done: !m.done }));
+  const toggleDone = id => saveMemo(id, flipDone);
   // 復習: 覚えた / まだ / あとで
   const reviewMemo = (id, result) => saveMemo(id, m => srsReview(m, result));
   // 復習に入れる（すぐ対象にせず、既定の間隔をあけてから出す）
@@ -9052,7 +9072,7 @@ function App() {
   noteHRef.current = {
     save: (id, patch) => updateLive(id, m => ({ ...m, ...patch })),
     pin: id => updateLive(id, m => ({ ...m, pinned: !m.pinned })),
-    done: id => updateLive(id, m => ({ ...m, done: !m.done })),
+    done: id => updateLive(id, flipDone),
     move: (id, fid) => updateLive(id, m => ({ ...m, notebookId: fid || null })),
     review: (id, r) => updateLive(id, m => srsReview(m, r)),
     startReview: id => updateLive(id, m => srsStart(m, null, 0)),
@@ -9740,6 +9760,7 @@ const CSS = `
 .card:hover { transform:translateY(-2px); box-shadow:0 10px 24px rgba(120,95,55,.13); }
 .card.pinned { background:linear-gradient(180deg,#fffaf0,var(--card)); }
 .card.done { opacity:.58; }
+.done-day { font-size:11.5px; font-weight:700; color:var(--soft); margin-top:3px; }
 .card.done .title { text-decoration:line-through; text-decoration-color:var(--soft); }
 @keyframes pop { 0% { transform:scale(.97); box-shadow:0 0 0 6px color-mix(in srgb,var(--c) 30%,transparent); } 100% { transform:none; } }
 .card.fresh { animation:pop .9s ease; }

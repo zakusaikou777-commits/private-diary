@@ -82,6 +82,7 @@ body.task-dragging,body.task-dragging *{cursor:grabbing !important;user-select:n
 .btn:hover{border-color:var(--red);color:var(--red)}
 .btn.solid:hover{background:var(--red-d);color:#fdf1e6}
 .empty{text-align:center;color:var(--soft);font-size:13px;padding:26px 10px;line-height:1.9}
+.logmore{display:block;width:100%;margin:14px 0 4px;padding:10px}
 .note{font-size:11.5px;color:var(--soft);line-height:1.75;margin:9px 2px 0}
 #toast{position:fixed;left:14px;right:14px;bottom:18px;background:var(--ink);color:var(--paper);border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.6;z-index:40;display:none}
 .gtbox{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
@@ -215,10 +216,11 @@ function addDays(s,n){var p=s.split("-").map(Number);var d=new Date(p[0],p[1]-1,
 // GDEL: Googleタスク側の削除の記録 {id: GoogleのタスクID, at}。Drive同期で端末間に配る。
 // 端末ごとの控え（tasks:gtaskDeleted）だけだと、ある端末で消したタスクを、
 // まだそれを知らない別の端末の「Googleタスクと同期」が新しいタスクとして取り込み直してしまう。
-var T=[], DEL=[], GDEL=[];
+// LOG: 片付けた完了タスクの記録 {id, title, date, time, doneAt, was}（v58。pruneDone）。題名と日付だけを、ずっと残す
+var T=[], DEL=[], GDEL=[], LOG=[];
 try{
   var o=JSON.parse(store.get(KEY)||"null");
-  if(o){ if(Array.isArray(o.items))T=o.items; if(Array.isArray(o.deleted))DEL=o.deleted; if(Array.isArray(o.gdel))GDEL=o.gdel; }
+  if(o){ if(Array.isArray(o.items))T=o.items; if(Array.isArray(o.deleted))DEL=o.deleted; if(Array.isArray(o.gdel))GDEL=o.gdel; if(Array.isArray(o.log))LOG=o.log; }
 }catch(e){}
 /* sync.js が項目に付ける管理用の印。決め打ちのキーだけで作り直すと、この印が
    毎回落ちてしまい、sync.js 側の「一度同期した項目がDriveから消えている＝
@@ -231,6 +233,14 @@ var DATE_RE=/^\d{4}-\d{2}-\d{2}$/, TIME_RE=/^\d{2}:\d{2}$/, REP_RE=/^(daily|week
 function okDate(v){ v=(v==null?"":String(v)); return DATE_RE.test(v)?v:""; }
 function okTime(v){ v=(v==null?"":String(v)); return TIME_RE.test(v)?v:""; }
 function okRep(v){ v=(v==null?"":String(v)); return REP_RE.test(v)?v:""; }
+/* 延ばす前の予定日（v58）。日記の「この日の予定と実績」で、その日に予定していたことを出すのに使う。
+   その日が来てから（当日か、過ぎてから）動かしたときだけ残す。先の予定を組み直しただけなら要らない */
+var WAS_MAX=10;
+function okWas(a){ return Array.isArray(a)?a.map(okDate).filter(Boolean).slice(-WAS_MAX):[]; }
+function noteMoved(t,nd){
+  if(t.done||!t.date||t.date===nd||t.date>todayStr())return;
+  t.was=okWas(t.was).filter(function(d){return d!==t.date;}).concat(t.date).slice(-WAS_MAX);
+}
 /* id は画面の属性やキーに使う。形の違う id（取り込んだファイル由来など）は
    同じ規則で作り直す。端末ごとに違う id にすると、Drive同期のたびに増殖するため */
 function hashId(s){
@@ -267,6 +277,7 @@ function normalize(){
     if(typeof x.ord==="number"&&isFinite(x.ord))o.ord=x.ord;
     // 並べ替えた時刻。並びは中身（updatedAt）とは別にマージする（pickTask）。v53
     if(typeof x.ordAt==="number"&&isFinite(x.ordAt))o.ordAt=x.ordAt;
+    var was=okWas(x.was); if(was.length)o.was=was;
     // id を作り直したものは Drive にはまだ無いので、「同期済み」の印は持ち越さない
     if(id===String(x.id)) SYNC_FIELDS.forEach(function(k){ if(x[k]!==undefined)o[k]=x[k]; });
     return o;
@@ -293,6 +304,25 @@ function normalize(){
   });
   T=out2;
   GDEL=GDEL.filter(function(x){ return x&&x.id; });
+  LOG=logTidy(LOG,T,DEL);
+}
+/* 片付けた記録をそろえる（v58）。同じ id は1つにし、終えた順（新しいものが先）に並べる。
+   ・一覧に生きているタスク（未完了に戻したなど）の記録は要らない
+   ・利用者が消したもの（v の付かない削除の記録）は出さない。片付けの記録（v つき）では消さない */
+function logTidy(list,items,tombs){
+  var live=Object.create(null), gone=Object.create(null), by=Object.create(null), out=[];
+  (items||[]).forEach(function(t){ live[t.id]=1; });
+  (tombs||[]).forEach(function(x){ if(x&&x.id&&x.v===undefined)gone[x.id]=Math.max(gone[x.id]||0,x.at||0); });
+  (list||[]).forEach(function(x){
+    if(!x||typeof x!=="object"||x.id==null||x.id==="")return;
+    var at=Number(x.doneAt), id=fixId(x.id);
+    if(!(at>0)||!isFinite(at)||live[id]||(gone[id]||0)>=at)return;
+    var o={id:id,title:String(x.title||""),doneAt:at}, d=okDate(x.date), h=okTime(x.time), w=okWas(x.was);
+    if(d)o.date=d; if(h)o.time=h; if(w.length)o.was=w;
+    if(!by[id])out.push(o); else if(at<=by[id].doneAt)return; else out[out.indexOf(by[id])]=o;
+    by[id]=o;
+  });
+  return out.sort(function(a,b){ return b.doneAt-a.doneAt||(a.id<b.id?-1:1); });
 }
 normalize();
 /* 書けなかったことを黙っていると、閉じたときに追加・完了が全部消えてから気づくことになる */
@@ -312,7 +342,7 @@ function hideStoreWarn(){
 }
 function writeStore(){
   var okNow=false;
-  try{ okNow=store.set(KEY,JSON.stringify({items:T,deleted:DEL,gdel:GDEL})); }catch(e){ okNow=false; }
+  try{ okNow=store.set(KEY,JSON.stringify({items:T,deleted:DEL,gdel:GDEL,log:LOG})); }catch(e){ okNow=false; }
   if(!okNow){ if(!saveFailed){ saveFailed=true; showStoreWarn(); } }
   else if(saveFailed){ saveFailed=false; hideStoreWarn(); }   // 空きができたら黙って直す
   return okNow;
@@ -637,6 +667,7 @@ function fromGoogle(g,base){
   // 画面で直したときと同じ決まり。合わせないと、Googleタスクで15日へ移した毎月のタスクが、
   // 次の回から元の日付に戻ってしまう
   if(nd&&(nd!==t.date||!t.repDay))t.repDay=Number(nd.split("-")[2]);
+  if(base)noteMoved(t,nd);
   t.date=nd;
   t.done=(g.status==="completed");
   if(t.done){
@@ -978,7 +1009,26 @@ function toggle(id){
 }
 
 /* ══════ 一覧 ══════ */
-var filter="open", editId=null;
+var filter="open", editId=null, logShow=0;   // logShow: 半年より前の記録を何件出しているか（0 は閉じている）
+var LOG_PAGE=100;
+function doneLabel(ms){
+  var d=new Date(ms); if(!ms||isNaN(d))return "";
+  return (d.getFullYear()===new Date().getFullYear()?"":d.getFullYear()+"/")+(d.getMonth()+1)+"/"+d.getDate()+" "+d.getHours()+":"+pad(d.getMinutes())+"に完了";
+}
+/* 片付けた記録の一覧（v58）。「完了」のいちばん下に出す。何年ぶんにもなるので、押したときに少しずつ描く */
+function logHtml(){
+  if(filter!=="done"||!LOG.length)return "";
+  if(!logShow)return '<button class="btn logmore" data-logmore="1">半年より前に終えたタスクの記録を見る（'+LOG.length+'件）</button>';
+  var h='<div class="gh">半年より前の記録（題名と日付だけ）</div>';
+  LOG.slice(0,logShow).forEach(function(x){
+    h+='<div class="item done"><div class="irow"><div class="ib"><div class="it">'+esc(x.title||"(無題)")+'</div><div class="im">'
+     + '<span class="pill">'+esc(doneLabel(x.doneAt))+'</span>'
+     + (x.date?'<span>予定 '+esc(x.date.replace(/-0?/g,"/"))+'</span>':'')
+     + '</div></div><div class="acts"><button class="mini" data-logdel="'+esc(x.id)+'" title="この記録を消す" aria-label="「'+esc(x.title)+'」の記録を消す">🗑</button></div></div></div>';
+  });
+  if(LOG.length>logShow)h+='<button class="btn logmore" data-logmore="1">もっと前を見る（残り'+(LOG.length-logShow)+'件）</button>';
+  return h;
+}
 function counts(){
   var c={open:0,today:0,over:0,none:0,done:0};
   T.forEach(function(t){
@@ -988,6 +1038,7 @@ function counts(){
     if(isToday(t))c.today++;
     if(!t.date)c.none++;
   });
+  c.done+=LOG.length;
   return c;
 }
 function visible(){
@@ -1070,7 +1121,9 @@ function render(){
   $("count").innerHTML= c.open? ("のこり <b>"+c.open+"</b>"+(c.over?" · 期限切れ "+c.over:"")) : "ぜんぶ完了";
 
   var l=visible(),h="",lastG="",shownEdit=null;
-  if(!l.length){
+  if(!l.length&&filter==="done"&&LOG.length){
+    h='<div class="empty">この半年に終えたタスクはありません。</div>';
+  } else if(!l.length){
     h='<div class="empty">'+(T.length?"この条件に合うタスクはありません。":"まだタスクがありません。<br>上の欄に、やることを書いてみてください。")+'</div>';
   } else {
     l.forEach(function(t){
@@ -1085,6 +1138,7 @@ function render(){
        + '<button class="ck'+(t.done?" on":"")+'" data-ck="'+esc(t.id)+'" aria-label="完了">'+(t.done?"✓":"")+'</button>'
        + '<div class="ib"><div class="it">'+esc(t.title)+'</div><div class="im">';
       if(t.date)h+='<span class="pill'+(over?" due":(t.date===todayStr()?" today":""))+'">'+esc(dueLabel(t))+'</span>';
+      if(t.done&&t.doneAt)h+='<span class="pill">'+esc(doneLabel(t.doneAt))+'</span>';
       if(t.rep)h+='<span class="pill rep">'+esc(REP_LABEL[t.rep]||"")+'</span>';
       if(t.gcalEventId)h+='<span class="pill cal">カレンダー</span>';
       if(t.note)h+='<span>'+esc(t.note.split("\n")[0].slice(0,40))+(t.note.length>40?"…":"")+'</span>';
@@ -1108,7 +1162,7 @@ function render(){
       h+='</div>';
     });
   }
-  $("list").innerHTML=h;
+  $("list").innerHTML=h+logHtml();
   editFormId=shownEdit;   // いまDOMに出したフォームのタスク（出していなければnull）
   editBase={};
   EDIT_FIELDS.forEach(function(id){ var el=$(id); if(el)editBase[id]=el.value; });
@@ -1137,12 +1191,23 @@ $("list").addEventListener("click",function(e){
       // 「毎月28日」に固定されてしまい、翌月に元の日付へ戻らなくなる。
       // 毎週などから毎月に変えたときも、いまの期限の日に合わせる（v55。最初の回の日付が残っていて、別の日になった）
       if(nd&&(nd!==t2.date||!t2.repDay||(nr==="monthly"&&nr!==t2.rep)))t2.repDay=Number(nd.split("-")[2]);
+      noteMoved(t2,nd);
       t2.date=nd; t2.rep=nr;
       if("eTime" in ch)t2.time=ch.eTime;
       if("eNote" in ch)t2.note=ch.eNote;
       t2.updatedAt=Date.now();
     }
     editId=null; save(); return;
+  }
+  if(b.getAttribute("data-logmore")){ logShow+=LOG_PAGE; render(); return; }
+  if((id=b.getAttribute("data-logdel"))){
+    var lg=LOG.filter(function(x){return x.id===id;})[0];
+    if(lg&&window.confirm("「"+(lg.title||"(無題)")+"」の記録を消しますか？")){
+      LOG=LOG.filter(function(x){return x.id!==id;});
+      DEL.push({id:id,at:Date.now()});   // ほかの端末の記録も消す（片付けの記録と違い、v を付けない）
+      persistOnly();
+    }
+    return;
   }
   if((id=b.getAttribute("data-del"))){
     var t3=byId(id);
@@ -1307,9 +1372,10 @@ window.addEventListener("message",function(e){
 
 /* ══════ 同期 ══════ */
 var sync=null;
-function syncGetLocal(){ return {items:T, deleted:DEL, gdel:GDEL}; }
+function syncGetLocal(){ return {items:T, deleted:DEL, gdel:GDEL, log:LOG}; }
 function syncSetLocal(d){
   T=d.items||[]; DEL=d.deleted||[]; GDEL=Array.isArray(d.gdel)?d.gdel:[];
+  if(Array.isArray(d.log))LOG=d.log;
   normalize();
   writeStore();
   if(editId&&!byId(editId))editId=null;
@@ -1325,6 +1391,7 @@ window.addEventListener("storage",function(e){
   try{ o=JSON.parse(e.newValue); }catch(err){ return; }
   if(!o||!Array.isArray(o.items))return;
   T=o.items; DEL=Array.isArray(o.deleted)?o.deleted:[]; GDEL=Array.isArray(o.gdel)?o.gdel:[];
+  if(Array.isArray(o.log))LOG=o.log;   // 古い版のタブは記録を持たずに書く。そのときは手元の記録を残す（v58）
   normalize();
   if(editId&&!byId(editId))editId=null;
   render();
@@ -1337,6 +1404,8 @@ function pickTask(l,r,win){
   var lose=(win===l)?r:l, o=null;
   var copy=function(){ if(!o){ o={}; for(var k in win) o[k]=win[k]; } return o; };
   // 並び（ord）は中身とは別に、並べた時刻（ordAt）の新しい方を採る（v53。applyOrder を参照）
+  // 延ばす前の予定日（v58）は、古い版の端末を通ると落ちる。同じ版どうしなら、持っている方から戻す
+  if(lose.was&&!win.was&&(lose.updatedAt||0)===(win.updatedAt||0)) copy().was=lose.was;
   if((lose.ordAt||0)>(win.ordAt||0)&&typeof lose.ord==="number"){ copy().ord=lose.ord; o.ordAt=lose.ordAt; }
   if(!win.gtaskId&&!win.gtUnlinked&&lose.gtaskId){
     copy(); o.gtaskId=lose.gtaskId; o.gtaskUpdated=lose.gtaskUpdated||""; o.gtSyncedAt=lose.gtSyncedAt||0;
@@ -1357,7 +1426,8 @@ function syncMerge(local,remote,lastSync){
   var live=Object.create(null);
   items.forEach(function(t){ if(t.gtaskId)live[t.gtaskId]=1; });
   var gdel=tombMerge(local.gdel,remote.gdel).filter(function(x){ return x.v===undefined||!live[x.id]; });
-  return {items:items, deleted:tombs, gdel:gdel};
+  // 片付けた記録は両方の分を合わせる（v58）。古い版の端末が記録なしで送っても、次の同期でこちらの分が戻る
+  return {items:items, deleted:tombs, gdel:gdel, log:logTidy([].concat(local.log||[],remote.log||[]),items,tombs)};
 }
 function paintSync(st,auto){
   var b=$("bSync"); if(!b)return;
@@ -1616,7 +1686,9 @@ document.addEventListener("visibilitychange",function(){ if(document.visibilityS
    ★記録には「片付けた写しの版」（v）を付ける（v55）。長く開いていなかった端末では、ここにあるのは古い写しで、
    ほかの端末ではもう未完了に戻してあるかもしれない。以前は「いま消した」と記録していたので、その新しい編集に
    勝ってしまい、全部の端末とGoogleタスクから消えていた。v より新しい編集があれば、混ぜたときに戻ってくる
-   （tombMerge・syncMerge）。Googleタスクの側も、そのときから変わっていなければ消す（gtSync） */
+   （tombMerge・syncMerge）。Googleタスクの側も、そのときから変わっていなければ消す（gtSync）
+   ★何をいつ終えたかは残す（v58）。題名・予定日・完了日だけの小さな記録（LOG）にして、「完了」と日記から見られる。
+   メモの文は残さない（毎日の繰り返しで同じメモが何百件も重なり、容量を食うため） */
 var DONE_KEEP_MS=180*86400000;
 function pruneDone(){
   var cut=Date.now()-DONE_KEEP_MS, gone=[];
@@ -1629,12 +1701,14 @@ function pruneDone(){
   gone.forEach(function(t){
     DEL.push({id:t.id,at:now,v:t.updatedAt||t.createdAt||0});
     if(t.gtaskId)GDEL.push({id:t.gtaskId,at:now,v:t.gtaskUpdated||""});
+    LOG.push({id:t.id,title:t.title,date:t.date,time:t.time,doneAt:t.doneAt,was:t.was});
   });
+  LOG=logTidy(LOG,T,DEL);
   persistOnly();
   return gone.length;
 }
 receiveTaskAdd();
-(function(){ var n=pruneDone(); if(n)toast("完了から半年たったタスク"+n+"件を片付けました。",5000); })();
+(function(){ var n=pruneDone(); if(n)toast("完了から半年たったタスク"+n+"件を片付けました。題名と日付は「完了」に残してあります。",6000); })();
 renderQuick(); render();
 // プライベートブラウズなどで最初から保存できない場合も、黙って進めない
 if(!store.persistent()){ saveFailed=true; showStoreWarn(); }
