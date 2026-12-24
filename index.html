@@ -334,6 +334,25 @@ body.nk-dark .knnew{opacity:.12}
     }
     nkDarkApply();   // 暗室から離れたらタブ帯を明るく戻す（戻ってきて、まだ暗転中ならまた暗く）
   }
+  /* 日記帳の「この日の予定と実績」は、この端末にあるタスク・メモ・練習の記録を読む（v58）。ほかの端末の分は各アプリの
+     同期で届くが、タブは初めて出すときに読み込むので、開いていないアプリの分は古いままになる。日付が開かれたら、
+     まだのものを裏で順に読み込む（読み込むと自分で同期する）。自動同期が切ってある・ログインが切れているときは、
+     読み込んでも新しい分は来ないので何もしない（次に日付を開いたときにまた確かめる） */
+  var planT = null;
+  function nkLoadForPlan(){
+    if(planT) return;
+    var ok = false;
+    try{
+      var tk = JSON.parse(localStorage.getItem('shared:gd:token')||'null');
+      ok = localStorage.getItem('shared:nksync:auto')!=='0' && !!(tk && tk.token && tk.exp > Date.now()+60000);
+    }catch(e){}
+    if(!ok) return;
+    (function next(){
+      planT = null;
+      var app = ['tasks','kininari','autogenic','anshitsu'].filter(function(a){ return !loaded[a]; })[0];
+      if(app) planT = setTimeout(function(){ load(app); next(); }, 1200);
+    })();
+  }
   /* ── 暗室の暗転に合わせてタブ帯を暗くする ──────────────────
      暗室の黒い幕はフレームの中だけなので、上のタブ帯は覆えない。暗室から
      {nkDark:true/false} が届いたら、暗室のタブを表示している間だけ帯を暗くする。
@@ -380,6 +399,7 @@ body.nk-dark .knnew{opacity:.12}
     }
     if(e.data.knTab){ knModalOpen(false); show(e.data.knTab); return; }   // ☁の画面が開いたままだと、出したタブが隠れる（v55）
     if(e.data.nkOpenSync){ knModalOpen(true); return; }      // 日記帳のバナーから
+    if(e.data.nkWantPlan){ nkLoadForPlan(); return; }        // 日記帳の「この日の予定と実績」から
     if(e.data.nkSyncStatus){ knOnStatus(e.data.nkSyncStatus); return; }
     if(e.data.nkDiaryInfo){ knEnc = !!e.data.nkDiaryInfo.enc; knPaintEnc(); return; }
     if(e.data.nkSound){ nkSoundCmd(e.data.nkSound); return; }
@@ -1321,6 +1341,7 @@ body.nk-dark .knnew{opacity:.12}
   /* 各アプリを止める（フレームを空にする）。取り込みの前に、このウィンドウでも、
      知らせを受けたほかのウィンドウ（下の knBc）でも使う。 */
   function knStopFrames(){
+    clearTimeout(planT); planT=-1;   // 止めたアプリを、日記帳のための裏の読み込みがまた開かないように（v58）
     try{
       var frs=document.querySelectorAll('.appframe');
       for(var fi=0; fi<frs.length; fi++){ frs[fi].src='about:blank'; }
