@@ -390,6 +390,51 @@ body{ font-family:"Zen Kaku Gothic New","Hiragino Kaku Gothic ProN","Yu Gothic",
 /* PCでは右の欄の高さが画面で決まっている。予定の多い日・低い画面でも本文が潰れないようにする（足りなければ欄ごとスクロール） */
 @media (min-width: 768px){ .day-plan:not(.alone) .dp-body{ max-height:26vh; overflow-y:auto; } #editorSection:has(> .day-plan){ overflow-y:auto; } #editorSection > .day-plan ~ .editor-content{ flex-shrink:0; min-height:200px; } }
 @media (max-width: 767px){ .day-plan{ margin:8px 10px 0; } .dp-g{ flex-direction:column; align-items:stretch; gap:3px; } .dp-l{ width:auto; padding-top:0; } .dp-i,.dp-more{ padding:7px 11px; } .dp-all{ padding:8px 14px; } }
+.rv-open{ display:block; width:100%; margin:12px 0 4px; padding:9px 11px; border:1px solid var(--color-border); border-radius:9px; background:#fff; color:#2c2620; font-size:13px; font-weight:700; font-family:inherit; cursor:pointer; }
+.rv-open:hover{ border-color:#c0463c; color:#c0463c; }
+.modal-content.rv{ max-width:680px; width:94%; padding:0 20px 20px; }
+.rv-head{ position:sticky; top:-16px; z-index:2; background:var(--color-surface); padding:16px 0 10px; border-bottom:1px solid var(--color-border); border-radius:var(--radius-lg) var(--radius-lg) 0 0; }
+.rv-top,.rv-nav{ display:flex; align-items:center; gap:8px; }
+.rv-top .modal-header{ margin:0 auto 0 0; }
+.rv-nav{ margin-top:10px; }
+.rv-range{ flex:1; text-align:center; font-weight:700; font-size:15px; }
+.rv-head button{ min-width:40px; min-height:36px; border:1px solid var(--color-border); border-radius:9px; background:#fff; color:#2c2620; font:inherit; font-size:13px; cursor:pointer; }
+.rv-head button:hover:not(:disabled){ border-color:#c0463c; }
+.rv-head button:disabled{ opacity:.4; cursor:default; }
+.rv-mode{ display:flex; }
+.rv-mode button{ border-radius:9px 0 0 9px; min-width:46px; }
+.rv-mode button + button{ border-radius:0 9px 9px 0; border-left:none; }
+.rv-mode button[aria-pressed="true"]{ background:#c0463c; border-color:#c0463c; color:#fdf1e6; font-weight:700; }
+.rv-tiles{ display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:14px 0; }
+.rv-tile{ border:1px solid var(--color-border); border-radius:10px; padding:9px 11px; background:#fff; min-width:0; }
+.rv-l,.rv-s{ font-size:11px; color:var(--color-text-secondary); }
+.rv-l{ font-weight:700; }
+.rv-n{ font-size:26px; font-weight:600; line-height:1.3; }
+.rv-n small{ font-size:12px; font-weight:400; margin-left:2px; }
+.rv-sum{ font-size:12px; font-weight:700; color:var(--color-text-secondary); margin-bottom:5px; }
+.rv-bar{ display:flex; gap:2px; height:8px; border-radius:4px; overflow:hidden; margin-bottom:12px; }
+.rv-bar i{ flex:1 1 0; min-width:4px; }
+.rv-c-ontime{ background:#2f8a5b; } .rv-c-late{ background:#d69a1e; } .rv-c-open{ background:#b23a2c; } .rv-c-next{ background:#b9ae99; }
+.rv-c-noplan,.rv-c-unknown{ background:transparent; box-shadow:inset 0 0 0 1.5px #b9ae99; }
+.rv-g{ border-top:1px solid var(--color-border); padding:4px 0; }
+.rv-g summary{ display:flex; align-items:center; gap:7px; padding:8px 2px; font-size:13px; font-weight:700; cursor:pointer; list-style:none; }
+.rv-g summary::-webkit-details-marker{ display:none; }
+.rv-g summary::after{ content:"▾"; color:var(--color-text-secondary); transition:transform .15s; }
+.rv-g:not([open]) summary::after{ transform:rotate(-90deg); }
+.rv-g summary i{ width:10px; height:10px; border-radius:3px; flex:none; }
+.rv-g summary b{ margin-left:auto; font-weight:700; }
+.rv-row{ display:block; width:100%; text-align:left; border:none; border-radius:8px; background:none; padding:7px 8px; font-family:inherit; color:inherit; cursor:pointer; }
+.rv-row:hover{ background:rgba(120,95,55,.09); }
+.rv-t{ display:block; font-size:14px; overflow-wrap:anywhere; }
+.rv-m{ display:block; font-size:11.5px; color:var(--color-text-secondary); margin-top:1px; }
+.rv-m em{ font-style:normal; border:1px solid var(--color-border); border-radius:999px; padding:0 7px; margin-left:7px; font-size:10.5px; white-space:nowrap; }
+.rv-more{ display:block; width:100%; border:1px dashed var(--color-border); background:none; color:var(--color-text-secondary); border-radius:9px; padding:8px; margin:5px 0; font-size:12px; font-family:inherit; cursor:pointer; }
+.rv-hint{ font-size:11px; color:var(--color-text-secondary); margin:8px 2px 0; }
+.rv-none{ text-align:center; color:var(--color-text-secondary); font-size:13px; padding:18px 0; margin:0; }
+.rv-foot{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; border-top:1px solid var(--color-border); padding-top:12px; font-size:13px; font-weight:700; }
+.rv-foot span{ font-size:11px; font-weight:400; color:var(--color-text-secondary); }
+.rv-out{ display:flex; gap:8px; }
+@media (max-width: 767px){ .modal-content.rv{ padding:0 13px 16px; } .rv-n{ font-size:22px; } .rv-tile{ padding:8px 9px; } .rv-range{ font-size:13.5px; } .rv-foot span{ display:block; } }
 .kn-cal-item b{ color:#c0463c; font-weight:700; margin-right:6px; }
 </style>
 <!-- Googleの認証とDriveの通信は全アプリ共通の sync.js（NKSync.drive）を使う。読み込んだだけでは何もしない -->
@@ -448,6 +493,7 @@ body{ font-family:"Zen Kaku Gothic New","Hiragino Kaku Gothic ProN","Yu Gothic",
                         <div class="calendar-day-header">土</div>
                         <div id="calendarDays"></div>
                     </div>
+                    <button type="button" class="rv-open" onclick="openReview()">📊 週・月のふり返り</button>
                 </div>
 
                 <div class="find-box">
@@ -552,6 +598,35 @@ body{ font-family:"Zen Kaku Gothic New","Hiragino Kaku Gothic ProN","Yu Gothic",
             </div>
             <div class="modal-footer">
                 <button class="btn btn-secondary" onclick="closeModal('securityModal')">閉じる</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 週・月のふり返り（v59）。中身は renderReview が描く -->
+    <div class="modal" id="reviewModal">
+        <div class="modal-content rv" role="dialog" aria-modal="true" aria-labelledby="reviewTitle">
+            <div class="rv-head">
+                <div class="rv-top">
+                    <div class="modal-header" id="reviewTitle">📊 ふり返り</div>
+                    <div class="rv-mode" role="group" aria-label="期間の長さ">
+                        <button type="button" data-m="week">週</button><button type="button" data-m="month">月</button>
+                    </div>
+                    <button type="button" class="rv-x" data-close="1" aria-label="閉じる">✕</button>
+                </div>
+                <div class="rv-nav">
+                    <button type="button" data-step="-1" id="reviewPrev">◀</button>
+                    <div class="rv-range" id="reviewRange" aria-live="polite"></div>
+                    <button type="button" data-step="1" id="reviewNext">▶</button>
+                    <button type="button" class="rv-now" data-now="1" id="reviewNow"></button>
+                </div>
+            </div>
+            <div class="modal-body" id="reviewBody"></div>
+            <div class="rv-foot">
+                <div>表計算用に書き出す<span>（CSV。Excel や Google スプレッドシートで開けます）</span></div>
+                <div class="rv-out">
+                    <button type="button" class="btn btn-primary btn-sm" data-out="now" id="reviewOut"></button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-out="all">全部の期間</button>
+                </div>
             </div>
         </div>
     </div>
@@ -2070,7 +2145,7 @@ function planLoad() {
   const arr = v => Array.isArray(v) ? v : [];
   const isDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
   const thing = (o, app, done) => ({
-    app, title: String(o.title == null ? '' : o.title).replace(/\s+/g, ' ').trim().slice(0, 120) || '(無題)',
+    app, cat: app === 'kininari' && typeof o.category === 'string' ? o.category : '', title: String(o.title == null ? '' : o.title).replace(/\s+/g, ' ').trim().slice(0, 120) || '(無題)',
     date: isDate(o.date) ? o.date : '', time: typeof o.time === 'string' ? o.time : '',
     was: arr(o.was).filter(isDate), done, doneAt: done && Number(o.doneAt) > 0 ? Number(o.doneAt) : 0
   });
@@ -2201,7 +2276,164 @@ function planAskOthers() {
 window.addEventListener('storage', e => {
   if (e.key !== null && !PLAN_KEYS.includes(e.key)) return;
   planCache = null;
-  try { renderDayPlan(); } catch (err) {}
+  try { renderDayPlan(); renderReview(); } catch (err) {}
+});
+
+/* ── 週・月のふり返り（v59）──────────────────────────────
+   タスクと気になり帳の予定・実績を、週（カレンダーと同じ日曜から）か月でまとめて見る。表計算用に書き出せる。
+   読むのは「この日の予定と実績」と同じ planLoad（この端末にある分）。
+   ・載せるもの: その期間に予定していた（延ばす前の予定日も数える）か、その期間に終えたもの
+   ・予定日は「はじめの予定日」で比べる。延ばして延ばした先の日に終えたものも「遅れて終えた」になる */
+const REVIEW_GROUPS = [
+  { k: 'ontime', label: '予定どおり終えた', csv: '予定どおり', plan: true },
+  { k: 'late', label: '遅れて終えた', csv: '遅れて終えた', plan: true },
+  { k: 'open', label: 'まだ', csv: 'まだ', plan: true },
+  { k: 'next', label: 'これから', csv: 'これから', plan: true },
+  { k: 'noplan', label: '予定日なしで終えた', csv: '予定日なしで終えた' },
+  { k: 'unknown', label: '終えた日の記録がない', csv: '終えた日の記録なし' }
+];
+const REVIEW_MAX = 10, REVIEW_MODE_KEY = 'diary:reviewMode', APP_LABEL = { tasks: 'タスク', kininari: '気になり帳' };
+let review = { mode: 'week', base: '', all: new Set(), closed: new Set() };
+const dayGap = (a, b) => { const u = d => { const p = d.split('-').map(Number); return Date.UTC(p[0], p[1] - 1, p[2]); }; return Math.round((u(b) - u(a)) / 86400000); };
+const hhmm = ms => { const d = new Date(ms); return d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0'); };
+/** いま見ている期間の [初日, 最終日]。step: 前後にずらす数 */
+function reviewSpan(step = 0) {
+  const [y, m, d] = review.base.split('-').map(Number);
+  if (review.mode === 'month') return [localDateStr(new Date(y, m - 1 + step, 1)), localDateStr(new Date(y, m + step, 0))];
+  const sun = d - new Date(y, m - 1, d).getDay() + step * 7;
+  return [localDateStr(new Date(y, m - 1, sun)), localDateStr(new Date(y, m - 1, sun + 6))];
+}
+/** a〜b に予定していたもの・終えたもの。k は REVIEW_GROUPS の区分 */
+function reviewRows(a, b) {
+  const today = localDateStr(), inside = d => !!d && d >= a && d <= b, rows = [];
+  planLoad().things.forEach(x => {
+    const plan = x.was[0] || x.date, doneDay = x.doneAt ? localDateStr(new Date(x.doneAt)) : '';
+    const days = [doneDay, x.date, ...x.was].filter(inside);
+    if (!days.length) return;
+    const k = x.done ? !doneDay ? 'unknown' : !plan ? 'noplan' : doneDay <= plan ? 'ontime' : 'late'
+      : inside(x.date) && x.date >= today ? 'next' : 'open';
+    rows.push({ x, k, plan, doneDay, day: days[0], late: k === 'late' ? dayGap(plan, doneDay) : 0,
+      sort: (x.done && doneDay ? doneDay + String(x.doneAt).padStart(16, '0') : (k === 'next' ? x.date : plan) + (x.time || '99').padStart(5, '0')) });
+  });
+  return rows.sort((p, q) => p.sort < q.sort ? -1 : p.sort > q.sort ? 1 : 0);
+}
+function reviewPractice(a, b) {
+  return planLoad().practice.map(({ name, recs }) => {
+    const mine = recs.filter(r => r.date >= a && r.date <= b);
+    return { name, recs: mine, sec: mine.reduce((t, r) => t + Number(r.sec), 0) };
+  }).filter(p => p.recs.length);
+}
+function openReview() {
+  if (appLocked) { openUnlockModal(); return; }
+  try { if (localStorage.getItem(REVIEW_MODE_KEY) === 'month') review.mode = 'month'; } catch (e) {}
+  review.base = localDateStr(); review.all.clear();
+  openModal('reviewModal');
+  planAskOthers();
+  renderReview();
+}
+function renderReview() {
+  const modal = document.getElementById('reviewModal');
+  if (!modal || !modal.classList.contains('active')) return;
+  if (appLocked) { closeModal('reviewModal'); return; }
+  const month = review.mode === 'month', unit = month ? '月' : '週', today = localDateStr();
+  const [a, b] = reviewSpan(), isNow = a <= today && today <= b, inside = d => d >= a && d <= b;
+  const wd = d => { const p = d.split('-').map(Number); return `${p[1]}/${p[2]}(${'日月火水木金土'[new Date(p[0], p[1] - 1, p[2]).getDay()]})`; };
+  const day = d => (d.slice(0, 4) === a.slice(0, 4) || d.slice(0, 4) === b.slice(0, 4) ? '' : Number(d.slice(0, 4)) + '/') + wd(d);
+  modal.querySelectorAll('.rv-mode button').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.m === review.mode)));
+  document.getElementById('reviewRange').textContent = month ? `${Number(a.slice(0, 4))}年 ${Number(a.slice(5, 7))}月` : `${Number(a.slice(0, 4))}年 ${wd(a)} 〜 ${wd(b)}`;
+  document.getElementById('reviewPrev').setAttribute('aria-label', '前の' + unit);
+  document.getElementById('reviewNext').setAttribute('aria-label', '次の' + unit);
+  const now = document.getElementById('reviewNow'); now.textContent = month ? '今月' : '今週'; now.disabled = isNow;
+  document.getElementById('reviewOut').textContent = `この${unit}`;
+
+  const rows = reviewRows(a, b), doneIn = (list, p, q) => list.filter(r => r.doneDay && r.doneDay >= p && r.doneDay <= q).length;
+  const [pa, pb] = reviewSpan(-1), before = doneIn(reviewRows(pa, pb), pa, pb);
+  const did = reviewPractice(a, b), sec = did.reduce((t, p) => t + p.sec, 0);
+  const wrote = new Set(entries.map(e => e.date).filter(d => typeof d === 'string' && inside(d))).size;
+  const tile = (label, num, u, sub) => `<div class="rv-tile"><div class="rv-l">${label}</div><div class="rv-n">${num}<small>${u}</small></div><div class="rv-s">${escapeHtml(sub)}</div></div>`;
+  let html = `<div class="rv-tiles">${tile('終えたこと', doneIn(rows, a, b), '件', `前の${unit}は ${before}件`)}`
+    + tile('練習', sec ? Math.max(1, Math.round(sec / 60)) : 0, '分', did.length ? did.map(p => `${p.name} ${p.recs.length}回`).join('・') : '記録なし')
+    + tile('日記を書いた日', wrote, '日', `${dayGap(a, b) + 1}日のうち`) + '</div>';
+
+  const groups = REVIEW_GROUPS.map(g => ({ ...g, rows: rows.filter(r => r.k === g.k) })).filter(g => g.rows.length);
+  const planned = groups.filter(g => g.plan), total = planned.reduce((t, g) => t + g.rows.length, 0);
+  if (total) {
+    const pct = g => Math.round(g.rows.length / total * 100) + '%';
+    html += `<div class="rv-sum">予定があったもの ${total}件</div><div class="rv-bar" role="img" aria-label="予定があったもの ${total}件: ${planned.map(g => `${g.label} ${g.rows.length}件（${pct(g)}）`).join('、')}">`
+      + planned.map(g => `<i class="rv-c-${g.k}" style="flex-grow:${g.rows.length}" title="${g.label} ${g.rows.length}件（${pct(g)}）"></i>`).join('') + '</div>';
+  }
+  const note = r => {
+    const { x, k, plan, doneDay } = r, done = doneDay ? `${day(doneDay)} ${hhmm(x.doneAt)} に終えた` : '';
+    if (k === 'ontime') return plan === doneDay ? done : `${done}（予定 ${day(plan)}）`;
+    if (k === 'late') return `予定 ${day(plan)} → ${done}（${r.late}日おくれ）`;
+    if (k === 'noplan') return done;
+    if (k === 'unknown') return `予定 ${day(plan)}`;
+    if (k === 'next') return `${day(x.date)}${x.time ? ' ' + x.time : ''} の予定${plan !== x.date ? `（はじめは ${day(plan)}）` : ''}`;
+    return plan !== x.date ? `予定 ${day(plan)} → ${x.date ? day(x.date) + ' に変更' : '予定日なしに変更'}` : `予定 ${day(plan)}（${dayGap(plan, today)}日すぎ）`;
+  };
+  html += groups.map(g => {
+    const all = review.all.has(g.k) || g.rows.length <= REVIEW_MAX + 1;
+    return `<details class="rv-g" data-k="${g.k}"${review.closed.has(g.k) ? '' : ' open'}><summary><i class="rv-c-${g.k}"></i>${g.label}<b>${g.rows.length}件</b></summary>`
+      + (all ? g.rows : g.rows.slice(0, REVIEW_MAX)).map(r => `<button type="button" class="rv-row" data-d="${r.day}"><span class="rv-t">${escapeHtml(r.x.title)}</span><span class="rv-m">${escapeHtml(note(r))}<em>${APP_LABEL[r.x.app]}</em></span></button>`).join('')
+      + (all ? '' : `<button type="button" class="rv-more" data-more="${g.k}">ほか${g.rows.length - REVIEW_MAX}件を見る</button>`) + '</details>';
+  }).join('');
+  if (groups.length) html += '<p class="rv-hint">押すと、その日の日記を開きます。延ばしたものは、はじめの予定日で数えます。</p>';
+  else html += `<p class="rv-none">この${unit}に、予定も終えたこともありません。</p>`;
+  const body = document.getElementById('reviewBody');
+  body.innerHTML = html;
+  body.querySelectorAll('.rv-g').forEach(d => d.addEventListener('toggle', () => { review.closed[d.open ? 'delete' : 'add'](d.dataset.k); }));
+}
+/** 期間を動かす。今日が入る期間に来たら、週と月を切り替えても今日のある所へ行くようにする */
+function reviewGo(base) {
+  const today = localDateStr();
+  review.base = base; review.all.clear();
+  const [a, b] = reviewSpan();
+  if (a <= today && today <= b) review.base = today;
+  renderReview();
+}
+/** 表計算用の文。1行が1件。Excel で文字化けしないよう先頭に BOM、日付は 2026/12/24 の形 */
+function reviewCsv(a, b) {
+  const cell = v => {
+    let t = String(v == null ? '' : v);
+    // 「=」などで始まる題名（Web から取り込んだメモなど）を、表計算ソフトに式として動かさせない
+    if (/^[=+\-@＝＋－＠\t\r]/.test(t)) t = "'" + t;
+    return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+  };
+  const dt = d => d.replace(/-/g, '/');
+  const list = reviewRows(a, b).map(r => ({ key: r.doneDay || r.plan, row: [
+    APP_LABEL[r.x.app], r.x.title, r.x.cat, REVIEW_GROUPS.find(g => g.k === r.k).csv, dt(r.plan),
+    r.plan !== r.x.date ? r.x.date ? dt(r.x.date) : '予定日なし' : '', r.x.time, dt(r.doneDay), r.x.doneAt ? hhmm(r.x.doneAt) : '', r.late || '', ''] }));
+  reviewPractice(a, b).forEach(p => p.recs.forEach(r => {
+    const at = Number(r.ts) > 0 && localDateStr(new Date(Number(r.ts))) === r.date ? hhmm(Number(r.ts)) : '';
+    list.push({ key: r.date, row: [p.name, '練習', '', '練習', '', '', '', dt(r.date), at, '', Math.round(Number(r.sec) / 6) / 10] });
+  }));
+  list.sort((p, q) => p.key < q.key ? -1 : p.key > q.key ? 1 : 0);
+  const head = ['種類', '題名', '分類', '結果', '予定日', '変更後の予定日', '予定の時刻', '終えた日', '終えた時刻', '遅れた日数', '練習（分）'];
+  return { count: list.length, text: '\uFEFF' + [head, ...list.map(o => o.row)].map(r => r.map(cell).join(',')).join('\r\n') + '\r\n' };
+}
+function reviewExport(all) {
+  const [a, b] = all ? ['0000-00-00', '9999-99-99'] : reviewSpan();
+  const { count, text } = reviewCsv(a, b);
+  if (!count) { showToast('書き出すものがありません', 'warning'); return; }
+  const name = all ? `ふり返り_全部_${localDateStr()}.csv` : `ふり返り_${review.mode === 'month' ? a.slice(0, 7) : a + '_' + b}.csv`;
+  fileDownload(new Blob([text]), name, 'text/csv;charset=utf-8');
+  showToast(`${count}件を書き出しました（${name}）`, 'success');
+}
+document.getElementById('reviewModal').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.close) closeModal('reviewModal');
+  else if (b.dataset.m) { review.mode = b.dataset.m; try { localStorage.setItem(REVIEW_MODE_KEY, review.mode); } catch (err) {} reviewGo(review.base); }
+  else if (b.dataset.step) reviewGo(reviewSpan(Number(b.dataset.step))[0]);
+  else if (b.dataset.now) reviewGo(localDateStr());
+  else if (b.dataset.more) { review.all.add(b.dataset.more); renderReview(); }
+  else if (b.dataset.out) reviewExport(b.dataset.out === 'all');
+  else if (b.dataset.d) {
+    const d = b.dataset.d;
+    closeModal('reviewModal');
+    currentYear = Number(d.slice(0, 4)); currentMonth = Number(d.slice(5, 7)) - 1;
+    if (currentView !== 'calendar') switchView('calendar');
+    selectDate(d);
+  }
 });
 
 // クリップボードに画像が入っているか（スクリーンショットの貼り付け判定）
@@ -3335,8 +3567,8 @@ function renderEditor() {
             return { msg: 'ファイルを読めませんでした（別のパスフレーズで入れたものかもしれません）' };
         }
         /** 保存（ダウンロード）。中身は octet-stream にして、ブラウザに解釈させない */
-        function fileDownload(blob, name) {
-            const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }));
+        function fileDownload(blob, name, type = 'application/octet-stream') {
+            const url = URL.createObjectURL(new Blob([blob], { type }));
             const a = document.createElement('a');
             a.href = url; a.download = safeFileName(name); a.rel = 'noopener';
             document.body.appendChild(a);
