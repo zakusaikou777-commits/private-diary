@@ -115,6 +115,9 @@
         .calendar-day.has-entry::after { content: ''; position: absolute; bottom: 4px; width: 4px; height: 4px; background-color: var(--color-primary); border-radius: 50%; }
         .calendar-day.selected { background-color: var(--color-primary); color: white; font-weight: 700; }
         .calendar-day.selected::after { background-color: white; }
+        /* 選んだ日にマウスを置いている間（押した直後）、地の色だけ薄くなって白い数字が読めなかった（v60） */
+        .calendar-day.selected:hover:not(.other-month) { background-color: var(--color-primary); }
+        .calendar-day.selected .kn-task-dot:not(.cal) { background: white; }
         .list-container { display: none; }
         .list-container.active { display: block; }
         .search-box { margin-bottom: var(--space-16); }
@@ -367,10 +370,19 @@ body{ font-family:"Zen Kaku Gothic New","Hiragino Kaku Gothic ProN","Yu Gothic",
 .btn-primary{ box-shadow:0 4px 12px rgba(160,57,47,.28); }
 .calendar-day{ position:relative; }
 .kn-task-dot{ position:absolute; left:50%; bottom:3px; transform:translateX(-50%); width:5px; height:5px; border-radius:50%; background:#c0463c; box-shadow:0 0 0 2px rgba(192,70,60,.18); }
+.kn-task-dot.cal{ background:var(--color-surface); box-shadow:0 0 0 1.5px #8a7d68; }
+.gc-line{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 10px; margin:8px 4px 0; font-size:12px; color:#7a6f5e; }
+.gc-line[hidden], .gc-line button[hidden]{ display:none; }
+.gc-line label{ display:flex; align-items:center; gap:6px; min-height:32px; cursor:pointer; }
+.gc-line input{ width:16px; height:16px; margin:0; accent-color:#c0463c; cursor:pointer; }
+.gc-line button{ min-height:32px; padding:4px 10px; border:1px solid var(--color-border); border-radius:999px; background:#fff; color:#7a6f5e; font-size:12px; font-family:inherit; cursor:pointer; }
+.gc-line button:hover, .gc-line button.need{ border-color:#c0463c; color:#c0463c; }
+.gc-line button[aria-disabled="true"]{ opacity:.6; cursor:default; border-color:var(--color-border); color:#7a6f5e; }
 #kn-cal-tasks{ margin:12px 4px 4px; }
 .kn-cal-h{ font-size:12px; font-weight:700; color:#7a6f5e; margin:6px 2px; font-family:"Shippori Mincho",serif; }
 .kn-cal-item{ display:block; width:100%; text-align:left; border:1px solid var(--color-border); background:#fff; color:#2c2620; border-radius:9px; padding:8px 11px; margin:5px 0; font-size:13px; cursor:pointer; font-family:inherit; }
 .kn-cal-item:hover{ border-color:#c0463c; }
+.kn-cal-item i{ font-style:normal; font-size:11px; color:#7a6f5e; margin-left:7px; white-space:nowrap; }
 .kn-cal-more{ display:block; width:100%; border:1px dashed var(--color-border); background:none; color:#7a6f5e; border-radius:9px; padding:8px 11px; margin:5px 0; font-size:12px; cursor:pointer; font-family:inherit; }
 .day-plan{ flex:none; margin:10px 16px 0; padding:8px 11px; background:var(--color-bg-1,#f6efdf); border:1px solid var(--color-border); border-radius:10px; font-size:12px; }
 .day-plan.alone{ margin:0 16px 20px; }
@@ -494,6 +506,10 @@ body{ font-family:"Zen Kaku Gothic New","Hiragino Kaku Gothic ProN","Yu Gothic",
                         <div id="calendarDays"></div>
                     </div>
                     <button type="button" class="rv-open" onclick="openReview()">📊 週・月のふり返り</button>
+                    <div class="gc-line" id="gcalLine" hidden>
+                        <label><input type="checkbox" id="gcalOn" onchange="gcalToggle(this.checked)"> 📅 Googleカレンダー</label>
+                        <button type="button" id="gcalBtn" onclick="if(this.getAttribute('aria-disabled')!=='true')gcalTap()"></button>
+                    </div>
                 </div>
 
                 <div class="find-box">
@@ -2132,7 +2148,8 @@ window.addEventListener('beforeunload', (e) => {
 /* ── この日の予定と実績（v58）──────────────────────────────
    日付を開くと、タスク・気になり帳・くつろぎ・暗室から、その日に予定していたこと・終えたこと・できなかったこと・
    練習を並べる。押すと本文に入る。読むのはこの端末にある分だけで、書き換えはしない。
-   ほかの端末の分は、入口（index.html）に頼んで各アプリを裏で開いてもらい、その同期で届く（storage で描き直す）。 */
+   ほかの端末の分は、入口（index.html）に頼んで各アプリを裏で開いてもらい、その同期で届く（storage で描き直す）。
+   Googleカレンダーの予定も並べる（v60。下の「Googleカレンダーの予定」） */
 const PLAN_KEYS = ['tasks:v1', 'kininari:data:v2', 'autogenic:v1', 'image-streaming:v1'];
 const PLAN_MAX = 12;          // 1つの欄に出す数。多い日は「ほか◯件」にまとめる
 let planCache = null;         // 読んだ中身（気になり帳は大きいので、続けて描くときに読み直さない）
@@ -2147,7 +2164,7 @@ function planLoad() {
   const thing = (o, app, done) => ({
     app, cat: app === 'kininari' && typeof o.category === 'string' ? o.category : '', title: String(o.title == null ? '' : o.title).replace(/\s+/g, ' ').trim().slice(0, 120) || '(無題)',
     date: isDate(o.date) ? o.date : '', time: typeof o.time === 'string' ? o.time : '',
-    was: arr(o.was).filter(isDate), done, doneAt: done && Number(o.doneAt) > 0 ? Number(o.doneAt) : 0
+    ev: typeof o.gcalEventId === 'string' ? o.gcalEventId : '', was: arr(o.was).filter(isDate), done, doneAt: done && Number(o.doneAt) > 0 ? Number(o.doneAt) : 0
   });
   const obj = o => o && typeof o === 'object';
   const t = read('tasks:v1') || {}, k = read('kininari:data:v2') || {};
@@ -2162,10 +2179,12 @@ function planLoad() {
   };
   return planCache;
 }
+/** 12/24 の形。ds と年が違えば 2027/1/2 */
+const mdOf = (d, ds) => (d.slice(0, 4) === ds.slice(0, 4) ? '' : Number(d.slice(0, 4)) + '/') + Number(d.slice(5, 7)) + '/' + Number(d.slice(8, 10));
 /** その日の分を、出す欄ごとに分ける。返り値: [{label, lines:[文]}]（空の欄は入れない） */
 function planOf(ds) {
   const { things, practice } = planLoad(), today = localDateStr();
-  const md = d => (d.slice(0, 4) === ds.slice(0, 4) ? '' : Number(d.slice(0, 4)) + '/') + Number(d.slice(5, 7)) + '/' + Number(d.slice(8, 10));
+  const md = d => mdOf(d, ds);
   const done = [], missed = [], todo = [];
   things.forEach(x => {
     const doneDay = x.doneAt ? localDateStr(new Date(x.doneAt)) : '';
@@ -2188,7 +2207,9 @@ function planOf(ds) {
     if (mine.length) did.push({ k: 0, s: `🌙 ${name} ${Math.max(1, Math.round(mine.reduce((a, r) => a + Number(r.sec), 0) / 60))}分${mine.length > 1 ? `（${mine.length}回）` : ''}` });
   });
   const tidy = list => [...new Set(list.sort((a, b) => a.k < b.k ? -1 : a.k > b.k ? 1 : 0).map(o => o.s))];
+  const cal = gcalOn(ds).map(v => ({ k: v.s && v.a === ds ? v.s.padStart(5, '0') : '', s: gcalLine(v, ds) }));
   return [
+    { label: 'カレンダー', lines: tidy(cal) },
     { label: '終えたこと', lines: tidy(done) },
     { label: ds < today ? 'できなかったこと' : '日を変えたこと', lines: tidy(missed) },
     { label: ds === today ? 'まだのこと' : '予定', lines: tidy(todo) },
@@ -2200,8 +2221,9 @@ function renderDayPlan() {
   const old = document.getElementById('dayPlan');
   const bar = document.getElementById('rteBar'), empty = document.querySelector('#editorSection .empty-write');
   const ds = appLocked ? null : currentEntry && bar ? currentEntry.date : empty ? newEntryDefaultDate : null;
-  if (!ds || !/^\d{4}-\d{2}-\d{2}$/.test(ds)) { if (old) old.remove(); return; }
+  if (!ds || !/^\d{4}-\d{2}-\d{2}$/.test(ds)) { gcalDay = ''; if (old) old.remove(); return; }
   planAskOthers();
+  gcalDay = ds; gcalAuto();
   const groups = planOf(ds);
   if (!groups.length) { if (old) old.remove(); return; }
   let closed = false;
@@ -2274,10 +2296,215 @@ function planAskOthers() {
   try { if (window.top !== window.self) parent.postMessage({ nkWantPlan: true }, location.origin); } catch (e) {}
 }
 window.addEventListener('storage', e => {
+  // ほかのタブがカレンダーを読んだ・「出さない」にした
+  if (e.key === GCAL_KEY || e.key === GCAL_OFF_KEY) { gcalFromOther(); gcalRedraw(); gcalPaint(); return; }
   if (e.key !== null && !PLAN_KEYS.includes(e.key)) return;
   planCache = null;
   try { renderDayPlan(); renderReview(); } catch (err) {}
 });
+
+/* ── Googleカレンダーの予定（v60）──────────────────────────
+   自分のメインのカレンダー（primary）の予定を月ごとに読み、カレンダーの印・今月の予定・「この日の予定と実績」に並べる。
+   読むだけで、Google 側は変えない。権限はタスク・気になり帳の「カレンダーに登録」と同じもの（calendar.events）で足りる。
+   （ほかのカレンダーの一覧を読むには権限を増やす必要があるので、メインだけにしている）
+   ・自動で読むのは、自動同期が ON で、ログインが切れていないとき。切れていたら「↻」を押してつなぎ直す
+   ・ログインは1時間で切れるので、読んだ予定は diary:gcal:v1 に残し、切れていても通信が無くても見られるようにする。
+     Drive へは送らない（どの端末も自分で読む）。チェックを外すと消す
+   ・タスク・気になり帳から登録した予定は、そのタスク・メモがその日に出ているなら重ねて出さない */
+const GCAL_KEY = 'diary:gcal:v1', GCAL_OFF_KEY = 'diary:gcalOff';
+const GCAL_URL = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
+const GCAL_FRESH_MS = 10 * 60000, GCAL_PAST_MS = 12 * 3600000;   // 読み直すまでの時間（今月から先／過ぎた月）
+const GCAL_RETRY_MS = 5 * 60000;                                 // 自動で読めなかったときに、次に試すまで
+const GCAL_MONTHS = 13, GCAL_CHARS = 150000;                     // 残しておく月の数と大きさ（日記と同じ置き場なので控えめに）
+let gcalMem = null;          // { acct, m: { '2026-12': { at, ev: [{ t:題名, a:初日, b:最終日, s:始まり, e:終わり, i:id }] } } }
+let gcalDay = '';            // いま「この日の予定と実績」を出している日
+let gcalAsking = false;      // 「↻」からのログインを待っている
+let gcalProblem = '';        // 権限が無くて読めない
+const gcalBusy = new Map();  // 読んでいる最中の月
+const gcalWait = {};         // 月ごとの、次に自動で試してよい時刻
+function gcalOff() { try { return localStorage.getItem(GCAL_OFF_KEY) === '1'; } catch (e) { return false; } }
+function gcalRead() {
+  if (gcalMem) return gcalMem;
+  let o = null;
+  try { o = JSON.parse(localStorage.getItem(GCAL_KEY) || 'null'); } catch (e) {}
+  const m = {}, isDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v), str = v => v == null || typeof v === 'string';
+  if (o && o.m && typeof o.m === 'object') Object.keys(o.m).forEach(k => {
+    const x = o.m[k];
+    if (/^\d{4}-\d{2}$/.test(k) && x && Array.isArray(x.ev)) m[k] = { at: Number(x.at) || 0,
+      ev: x.ev.filter(v => v && typeof v.t === 'string' && isDate(v.a) && isDate(v.b) && str(v.s) && str(v.e)) };
+  });
+  return gcalMem = { acct: (o && o.acct) || '', m };
+}
+function gcalSave(keep) {
+  // 古い月から捨てるのは、残す分だけ。この画面で読んだ分は gcalMem に持ったままにする
+  const o = { acct: gcalMem.acct, m: { ...gcalMem.m } }, old = Object.keys(o.m).filter(k => k !== keep).sort((a, b) => o.m[a].at - o.m[b].at);
+  let txt = JSON.stringify(o);
+  while (old.length && (old.length >= GCAL_MONTHS || txt.length > GCAL_CHARS)) { delete o.m[old.shift()]; txt = JSON.stringify(o); }
+  // 入りきらないときは残さない（この画面を開いている間だけ出す）。日記を保存する場所を取らないように
+  try { if (txt.length > GCAL_CHARS) throw 0; localStorage.setItem(GCAL_KEY, txt); } catch (e) { try { localStorage.removeItem(GCAL_KEY); } catch (e2) {} }
+}
+/** ほかのタブが読んだ分を足し合わせる。置き換えると、残しきれなかった月が消えて、タブどうしで読み直し続けてしまう */
+function gcalFromOther() {
+  const old = gcalMem; gcalMem = null;
+  if (!old || gcalOff()) return;
+  const c = gcalRead();
+  if (c.acct && c.acct !== old.acct) return;             // 別のアカウントに替わった
+  c.acct = old.acct;
+  Object.keys(old.m).forEach(k => { if (!c.m[k] || c.m[k].at < old.m[k].at) c.m[k] = old.m[k]; });
+}
+/** Google の予定1件を、残す形にする。出さないもの（断った予定・「勤務場所」・取り消し）は null */
+function gcalEvent(o) {
+  if (!o || o.status === 'cancelled' || o.eventType === 'workingLocation' || !o.start || !o.end) return null;
+  if (Array.isArray(o.attendees) && o.attendees.some(p => p && p.self && p.responseStatus === 'declined')) return null;
+  const v = { t: String(o.summary == null ? '' : o.summary).replace(/\s+/g, ' ').trim().slice(0, 120) || '(無題)' };
+  if (o.start.date) {
+    const [y, m, d] = String(o.end.date || o.start.date).split('-').map(Number);
+    v.a = o.start.date;
+    v.b = localDateStr(new Date(y, m - 1, d - 1));       // 終日の「終わり」は次の日で届く
+    if (v.b < v.a) v.b = v.a;
+  } else {
+    const s = new Date(o.start.dateTime), e = new Date(o.end.dateTime);
+    if (isNaN(s) || isNaN(e)) return null;
+    v.a = v.b = localDateStr(s); v.s = hhmm(s);
+    if (e > s) {                                         // 0時ちょうどに終わるものは、前の日の 24:00
+      v.b = localDateStr(new Date(e - 1));
+      v.e = v.b === localDateStr(e) ? hhmm(e) : '24:00';
+    }
+  }
+  if (o.id && !o.recurringEventId) v.i = String(o.id);   // 重ねて出さないための目印（くり返しの予定には要らない）
+  return v;
+}
+async function gcalGet(tok, ym) {
+  const [y, m] = ym.split('-').map(Number), D = driveNeed(), ev = [];
+  const q = new URLSearchParams({
+    singleEvents: 'true', orderBy: 'startTime', maxResults: '250', maxAttendees: '1',
+    timeMin: new Date(new Date(y, m - 1, 1) - 1000).toISOString(), timeMax: new Date(y, m, 1).toISOString(),
+    fields: 'summary,nextPageToken,items(id,status,summary,start,end,eventType,recurringEventId,attendees(self,responseStatus))'
+  });
+  let name = '';
+  for (let i = 0; i < 8; i++) {
+    const r = await D.api(GCAL_URL + '?' + q, tok, { keep403: true, timeout: 20000 }) || {};
+    name = String(r.summary || '');
+    (Array.isArray(r.items) ? r.items : []).forEach(o => { const v = gcalEvent(o); if (v) ev.push(v); });
+    if (!r.nextPageToken) break;
+    q.set('pageToken', r.nextPageToken);
+  }
+  // だれのカレンダーか（ふつうはメールアドレス）は、別のアカウントに替わったと分かればよいので、数にして覚える
+  let h = 5381; for (const c of name) h = (h * 33 + c.codePointAt(0)) >>> 0;
+  return { acct: h.toString(36), ev };
+}
+/** 1か月分を読んで、変わっていれば描き直す。失敗は err に入れて返す */
+function gcalFetch(tok, ym) {
+  if (gcalBusy.has(ym)) return gcalBusy.get(ym);
+  const p = gcalGet(tok, ym).then(got => {
+    gcalProblem = '';
+    delete gcalWait[ym];
+    if (gcalOff()) return {};                            // 読んでいる間に「出さない」にした
+    const c = gcalRead(), was = JSON.stringify(c.m[ym] ? c.m[ym].ev : []);
+    const other = c.acct && c.acct !== got.acct;         // 別のアカウントの予定は残さない
+    if (other) c.m = {};
+    c.acct = got.acct; c.m[ym] = { at: Date.now(), ev: got.ev };
+    gcalSave(ym);
+    if (other || JSON.stringify(got.ev) !== was) gcalRedraw();
+    return {};
+  }).catch(e => {
+    console.warn('[diary] カレンダー', e);
+    const no = !!(e && e.status === 403 && !/rateLimit/i.test(e.reason || ''));
+    if (no) gcalProblem = 'Googleカレンダーを読む許可がありません。Google Cloud の設定で「Google Calendar API」が有効になっているかを確かめてください（手順は入口の ❓ にあります）';
+    gcalWait[ym] = Date.now() + (no ? 24 * 3600000 : GCAL_RETRY_MS);
+    return { err: gcalProblem || driveErrMsg(e) || 'カレンダーを読めませんでした。通信を確かめて、もう一度お試しください' };
+  }).finally(() => { gcalBusy.delete(ym); gcalPaint(); });
+  gcalBusy.set(ym, p);
+  gcalPaint();
+  return p;
+}
+function gcalRedraw() {
+  try { if (window.knOverlay) window.knOverlay(); renderDayPlan(); } catch (e) {}
+}
+/** いま要る月: カレンダーに出している月と、開いている日の月 */
+function gcalMonths() {
+  return [...new Set([`${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`, gcalDay.slice(0, 7)].filter(Boolean))];
+}
+function gcalToken() { const D = driveLib(); return D ? D.tokenRead(D.STD_SCOPE) : null; }
+/** 古くなった月を、何も聞かずに読み直す（自動同期が ON で、ログインが切れていないときだけ） */
+function gcalAuto() {
+  if (appLocked || gcalOff() || !autoSyncDriveEnabled || document.visibilityState === 'hidden' || navigator.onLine === false) return;
+  const tok = gcalToken(); if (!tok) return;
+  const now = Date.now(), nowYm = localDateStr().slice(0, 7);
+  gcalMonths().forEach(ym => {
+    const c = gcalRead().m[ym], age = c ? now - c.at : -1;
+    if ((age >= 0 && age < (ym < nowYm ? GCAL_PAST_MS : GCAL_FRESH_MS)) || now < (gcalWait[ym] || 0)) return;
+    gcalFetch(tok, ym);
+  });
+}
+/** 「↻」を押したとき。ログインが切れていれば、ここでつなぎ直す（★クリックの中で、await の前に頼む） */
+function gcalTap() {
+  const had = !!gcalToken(), months = gcalMonths();
+  gcalAsking = true; gcalPaint();
+  driveToken(true).then(tok => {
+    gcalAsking = false;
+    if (!had) driveSyncOnOpen({});                       // 切れていて待たせていた日記の同期も、このログインで続ける
+    return Promise.all(months.map(ym => gcalFetch(tok, ym)));
+  }).then(rs => {
+    const bad = rs.find(r => r && r.err);
+    if (bad) showToast(bad.err, 'error');
+  }, e => showToast(driveErrMsg(e) || 'Googleにつなげませんでした', 'error'))
+    .finally(() => { gcalAsking = false; paintDriveChip(); });
+}
+function gcalToggle(on) {
+  gcalMem = null; gcalProblem = '';
+  try { if (on) localStorage.removeItem(GCAL_OFF_KEY); else { localStorage.setItem(GCAL_OFF_KEY, '1'); localStorage.removeItem(GCAL_KEY); } } catch (e) {}
+  gcalRedraw();
+  if (on) gcalTap(); else gcalPaint();
+}
+/** カレンダーの下の「☑ Googleカレンダー ↻」の行 */
+function gcalPaint() {
+  const el = document.getElementById('gcalLine'); if (!el) return;
+  el.hidden = appLocked || !driveLib();
+  if (el.hidden) return;
+  const on = !gcalOff(), b = document.getElementById('gcalBtn'), c = gcalRead().m[gcalMonths()[0]], tok = gcalToken();
+  document.getElementById('gcalOn').checked = on;
+  b.hidden = !on;
+  if (!on) return;
+  const d = c && new Date(c.at), when = !d ? '' : localDateStr(d) === localDateStr() ? hhmm(d) : `${d.getMonth() + 1}/${d.getDate()}`;
+  const busy = gcalAsking || gcalBusy.size > 0;
+  const txt = busy ? '読み込み中…' : gcalProblem ? '⚠ 読めません' : c ? `↻ 更新（${when}）` : tok ? '↻ 読み込む' : '↻ 押してつなぐ';
+  if (b.textContent !== txt) b.textContent = txt;
+  b.classList.toggle('need', !busy && (!!gcalProblem || !tok));
+  b.setAttribute('aria-disabled', String(busy));
+  b.title = busy ? '' : gcalProblem || (!tok ? (c ? `Googleのログインが切れています（1時間で切れます）。いま出ているのは ${when} に読んだ予定です。押すとつなぎ直します` : '押すと Google につないで、カレンダーの予定を読みます')
+    : `${when ? when + ' に読んだ予定です。' : ''}押すと読み直します`);
+}
+/** その予定が、タスク・気になり帳から登録したもので、その日にタスク・メモのほうが出ているか */
+function gcalDup(v, ds) {
+  const at = t => t ? t.padStart(5, '0') : '';
+  return planLoad().things.some(x => ((x.ev && x.ev === v.i) || (x.title === v.t && at(x.time) === at(v.s)))
+    && (x.date === ds || x.was.includes(ds) || (x.doneAt && localDateStr(new Date(x.doneAt)) === ds)));
+}
+/** その日にかかっている予定（続きの日も） */
+function gcalOn(ds) {
+  if (appLocked || gcalOff()) return [];
+  const c = gcalRead().m[ds.slice(0, 7)];
+  return c ? c.ev.filter(v => v.a <= ds && ds <= v.b && !gcalDup(v, ds)) : [];
+}
+function gcalLine(v, ds) {
+  if (!v.s) return `📅 ${v.t}${v.a !== v.b ? `（${mdOf(v.a, ds)}〜${mdOf(v.b, ds)}）` : ''}`;
+  if (v.a === v.b) return `📅 ${v.s}${v.e ? '〜' + v.e : ''} ${v.t}`;
+  return `📅 ${mdOf(v.a, ds)} ${v.s}〜${mdOf(v.b, ds)} ${v.e} ${v.t}`;
+}
+/** 「今月の予定」に出す、今日から先の予定。毎週の会議などでタスクが埋もれないよう、同じ題名・時刻は1行にまとめる */
+function gcalAhead(ym) {
+  const c = appLocked || gcalOff() ? null : gcalRead().m[ym]; if (!c) return [];
+  const today = localDateStr(), from = today > ym + '-01' ? today : ym + '-01', to = ym + '-31', seen = new Map();
+  c.ev.forEach(v => {
+    if (v.b < from || v.a > to) return;
+    const date = v.a < from ? from : v.a, key = v.t + '\n' + (v.s || '');
+    if (gcalDup(v, date)) return;
+    if (seen.has(key)) { seen.get(key).more++; return; }
+    seen.set(key, { app: 'gcal', date, more: 0, title: `📅 ${v.s && v.a === date ? v.s + ' ' : ''}${v.t}${dayGap(date, v.b) > (v.s ? 1 : 0) ? `（${mdOf(v.b, date)}まで）` : ''}` });
+  });
+  return [...seen.values()];
+}
 
 /* ── 週・月のふり返り（v59）──────────────────────────────
    タスクと気になり帳の予定・実績を、週（カレンダーと同じ日曜から）か月でまとめて見る。表計算用に書き出せる。
@@ -7610,6 +7837,8 @@ function driveChipTap() {
 }
 /** 「☁」の表示。自動同期がOFF・一度もつないでいないときは出さない */
 function paintDriveChip() {
+  // ログインの様子が変わったとき・1分ごと・戻ってきたときに通る所なので、カレンダーもここで見る（v60）
+  try { gcalAuto(); gcalPaint(); } catch (e) { console.warn('[diary] カレンダー', e); }
   const el = document.getElementById('driveChip');
   if (!el) return;
   // 同期が止まっているときは、まだつないだことの無い端末でも出す（押すとパスフレーズを聞いて読み込む）。
@@ -7667,31 +7896,35 @@ window.addEventListener('message', (e) => {
   var MONTH_MAX=8, knAllMonth='';
   function knOverlay(){
     var cont=document.getElementById('calendarDays'); if(!cont) return;
-    // 気になり帳の日付つきのメモと、タスク（v58）。まだ終えていないもの
+    // 気になり帳の日付つきのメモと、タスク（v58）。まだ終えていないもの。Googleカレンダーの予定（v60）も
     var byDate={};
     planLoad().things.forEach(function(m){ if(m.date && !m.done){ (byDate[m.date]=byDate[m.date]||[]).push(m); } });
     var month=[];
     var cells=cont.querySelectorAll('.calendar-day');
     Array.prototype.forEach.call(cells,function(cell){
       var oc=cell.getAttribute('onclick')||''; var mm=oc.match(/selectDate\('(\d{4}-\d{2}-\d{2})'\)/); if(!mm) return;
-      var ds=mm[1]; var ts=byDate[ds]; if(ts&&ts.length){
-        cell.classList.add('kn-has-task');
-        if(!cell.querySelector('.kn-task-dot')){ var dot=document.createElement('span'); dot.className='kn-task-dot'; dot.title=ts.map(function(t){return t.title;}).join('\n'); cell.appendChild(dot); }
-        ts.forEach(function(t){ month.push({date:ds,title:t.title,app:t.app}); });
-      }
+      // カレンダーだけが後から届くことがあるので、前に付けた印は付け直す
+      var dot=cell.querySelector('.kn-task-dot'); if(dot) dot.remove(); cell.classList.remove('kn-has-task');
+      var ds=mm[1]; var ts=byDate[ds]||[], evs=gcalOn(ds); if(!ts.length&&!evs.length) return;
+      cell.classList.add('kn-has-task');
+      dot=document.createElement('span'); dot.className='kn-task-dot'+(ts.length?'':' cal');   // カレンダーの予定だけの日は、白抜き
+      dot.title=ts.map(function(t){return t.title;}).concat(evs.map(function(v){return gcalLine(v,ds);})).join('\n'); cell.appendChild(dot);
+      ts.forEach(function(t){ month.push({date:ds,title:t.title,app:t.app}); });
     });
+    var ym=cont.querySelector('.calendar-day[onclick]'); ym=ym?ym.getAttribute('onclick').slice(12,19):'';
+    var ahead=gcalAhead(ym); month=month.concat(ahead);
+    gcalAuto(); gcalPaint();
     var host=document.getElementById('kn-cal-tasks');
     if(!host){ host=document.createElement('div'); host.id='kn-cal-tasks'; var cv=document.getElementById('calendarView'); if(cv){ cv.appendChild(host); } else { cont.parentNode.appendChild(host); } }
     month.sort(function(a,b){ return a.date.localeCompare(b.date); });
     if(!month.length){ host.innerHTML=''; return; }
     // タスクも入って長くなりうるので、多い月ははじめの8件だけ（押すと、その月は全部）
-    var ym=cont.querySelector('.calendar-day[onclick]'); ym=ym?ym.getAttribute('onclick').slice(12,19):'';
     var rest=knAllMonth===ym||month.length<=MONTH_MAX+1?0:month.length-MONTH_MAX;
     if(rest) month=month.slice(0,MONTH_MAX);
-    host.innerHTML='<div class="kn-cal-h">📝 今月の予定（タスク・気になり帳）</div>'+month.map(function(t){ return '<button type="button" class="kn-cal-item" data-app="'+t.app+'" data-knd="'+t.date+'"><b>'+esc(t.date.slice(5).replace('-','/'))+'</b>'+esc(t.title)+'</button>'; }).join('')
+    host.innerHTML='<div class="kn-cal-h">📝 今月の予定（タスク・気になり帳'+(ahead.length?'・カレンダー':'')+'）</div>'+month.map(function(t){ return '<button type="button" class="kn-cal-item" data-app="'+t.app+'" data-knd="'+t.date+'"><b>'+esc(t.date.slice(5).replace('-','/'))+'</b>'+esc(t.title)+(t.more?'<i>ほか'+t.more+'回</i>':'')+'</button>'; }).join('')
       +(rest?'<button type="button" class="kn-cal-more">ほか'+rest+'件を見る</button>':'');
     if(rest) host.querySelector('.kn-cal-more').addEventListener('click',function(){ knAllMonth=ym; knOverlay(); });
-    Array.prototype.forEach.call(host.querySelectorAll('.kn-cal-item'),function(b){ b.addEventListener('click',function(){ try{ window.parent.postMessage({knTab:b.getAttribute('data-app')},'*'); }catch(e){} }); });
+    Array.prototype.forEach.call(host.querySelectorAll('.kn-cal-item'),function(b){ b.addEventListener('click',function(){ if(b.getAttribute('data-app')==='gcal'){ selectDate(b.getAttribute('data-knd')); return; } try{ window.parent.postMessage({knTab:b.getAttribute('data-app')},'*'); }catch(e){} }); });
   }
   function wrap(){
     if(typeof window.renderCalendar!=='function'){ return false; }
@@ -7699,6 +7932,7 @@ window.addEventListener('message', (e) => {
     var w=function(){ var r=orig.apply(this,arguments); try{ knOverlay(); }catch(e){} return r; };
     w.__knWrapped=true; window.renderCalendar=w; return true;
   }
+  window.knOverlay=knOverlay;   // カレンダーの予定が届いたときに、印と今月の予定だけを描き直す（日付のボタンは作り直さない）
   function start(){ if(wrap()){ try{ window.renderCalendar(); }catch(e){} } else { setTimeout(start,150); } }
   window.addEventListener('storage',function(e){ if(e.key==='kininari:data:v2'||e.key==='tasks:v1'){ try{ window.renderCalendar(); }catch(_){}} });
   start();
