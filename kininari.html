@@ -314,6 +314,8 @@ function(a,b,c){if(!Vd(b))throw Error(m(200));return Wd(null,a,b,!1,c)};Q.unmoun
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 <!-- Googleの認証とDriveの通信は全アプリ共通の sync.js（NKSync.drive）を使う。読み込んだだけでは何もしない -->
 <script src="sync.js"></script>
+<!-- 行きたい場所の取り込みと、タイムラインの記録（日記帳と共通。v61） -->
+<script src="places.js"></script>
 </head>
 <body>
 <div id="root"></div>
@@ -4325,6 +4327,240 @@ function CalendarPanel({
     className: "ai-note"
   }, "Google\u30AB\u30EC\u30F3\u30C0\u30FC\uFF08\u30E1\u30A4\u30F3\uFF09\u306E\u4E88\u5B9A\u3092\u8868\u793A\u3057\u3066\u3044\u307E\u3059\u3002\u8868\u793A\u306F\u8AAD\u307F\u53D6\u308A\u5C02\u7528\u3067\u3059\u3002"))));
 }
+/* ── 行きたい場所（v61）──────────────────────────────
+   分類が「行きたい」のメモを、場所の一覧として「まだ／行った」で見る。行ったら、ふつうの「完了」と同じ印（done・doneAt）を
+   付けるので、カードにも、日記帳の「この日の予定と実績」・ふり返りにも、そのまま出る。
+   Googleマップに保存した場所は、書き出したファイルから取り込む（読み取りは places.js）。
+   ・何度取り込んでも二重にならない。同じ場所かは、リンクの中の場所の番号で比べる。番号の無いリンク（共有で届く短縮リンク）と
+     リンクの無いメモは、題名で比べる
+   ・取り込んだメモの id は場所の番号から決める。2台で別々に取り込んでも、同期で1つになる。取り込んだだけのメモの
+     更新時刻は 1（いちばん古い）にして、ほかの端末で「行った」にした・直した・消した方が必ず残るようにする */
+const PLACE_CAT = "行きたい", PLACE_FOLDER = "行きたい場所";
+const PLACE_FOLDER_ID = "gp-folder";   // 2台がそれぞれ作っても、同期で1つになるように決めておく
+/** 行きたい場所を入れるフォルダ。名前を変えてあっても、作ったフォルダならそれを使う */
+const findPlaceFolder = fs => fs.find(f => f.id === PLACE_FOLDER_ID) || findFolderByName(fs, PLACE_FOLDER);
+const knPlaces = () => window.NKPlaces || null;
+const memoPlaceKeys = m => {
+  const P = knPlaces();
+  return P ? (m.links || []).map(P.key).filter(Boolean) : [];
+};
+/** 地図を開くリンク。地図のリンクが無ければ、題名で探す */
+function memoMapUrl(m) {
+  const P = knPlaces();
+  const own = P && (m.links || []).find(u => P.isMap(u) && safeLink(u));
+  return own || "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(m.title || "");
+}
+/** 同じ場所のメモを探すための索引 */
+function placeFinder(memos) {
+  const P = knPlaces(), byKey = new Map(), byTitle = new Map(), byId = new Map();
+  memos.forEach(m => {
+    const keys = memoPlaceKeys(m);
+    keys.forEach(k => { if (!byKey.has(k)) byKey.set(k, m); });
+    byId.set(m.id, m);
+    // 場所の番号が分かっているものは、題名が同じでも別の店かもしれない（同じ名前の別の場所）
+    const t = P.norm(m.title);
+    if (m.category === PLACE_CAT && t && !byTitle.has(t)) byTitle.set(t, { m, sure: keys.some(k => k[0] !== "s") });
+  });
+  return it => {
+    if (it.k && byKey.has(it.k)) return byKey.get(it.k);
+    if (byId.has(placeMemoId(it))) return byId.get(placeMemoId(it));
+    const same = byTitle.get(P.norm(it.t));
+    return same && !(same.sure && it.k && it.k[0] !== "s") ? same.m : null;
+  };
+}
+function placeMemoId(it) {
+  if (it.k) return "gp-" + it.k.replace(/[^\w-]/g, "_");
+  let h = 5381;
+  for (const c of knPlaces().norm(it.t)) h = h * 33 + c.codePointAt(0) >>> 0;
+  return "gp-t_" + h.toString(36);
+}
+/** 取り込む場所を、新しい・もうある・前に消した、に分ける。同じ場所が2つのリストにあれば、タグを合わせて1つにする */
+function planPlaces(memos, tombs, lists) {
+  const find = placeFinder(memos), dead = new Set((tombs || []).map(t => t.id));
+  const fresh = new Map(), gone = new Map(), link = new Map(), same = new Set();
+  lists.forEach(l => {
+    const tag = l.want ? "" : l.name.replace(/^#/, "").trim().slice(0, 24);
+    l.items.forEach(it => {
+      const id = placeMemoId(it), hit = find(it);
+      if (hit) {
+        same.add(hit.id);
+        if (it.k && it.k[0] !== "s" && !memoPlaceKeys(hit).some(k => k[0] !== "s")) link.set(hit.id, it.u);
+        return;
+      }
+      const to = dead.has(id) ? gone : fresh, had = to.get(id);
+      const tags = [tag, ...it.tags.map(t => t.replace(/^#/, "").trim().slice(0, 24))].filter(Boolean);
+      if (had) had.tags = [...new Set([...had.tags, ...tags])];else to.set(id, { ...it, id, tags: [...new Set(tags)] });
+    });
+  });
+  return { fresh: [...fresh.values()], gone: [...gone.values()], link, same: same.size };
+}
+function placeMemo(it, folderId, at, revive) {
+  const esc = s => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return normalizeMemo({
+    id: it.id || uid(),
+    title: (it.t || (it.k && it.k[0] === "g" ? "地図で選んだ場所（" + it.k.slice(2) + "）" : "") || "(無題)").slice(0, 300),
+    body: it.n ? `<div>${esc(it.n).replace(/\n/g, "<br>")}</div>` : "",
+    category: PLACE_CAT, tags: (it.tags || []).slice(0, 12), links: it.u && safeLink(it.u) ? [it.u] : [], notebookId: folderId,
+    date: null, time: null, remind: null, srs: null, attachments: [], done: false, pinned: false, createdAt: at, updatedAt: revive ? Date.now() : 1
+  });
+}
+/** 貼り付けた文を、場所の名前とリンクに分ける（Googleマップの「共有」でコピーすると、名前・住所・リンクが並ぶことがある） */
+function placeFromText(s) {
+  const P = knPlaces(), m = /https?:\/\/[^\s]+/.exec(s);
+  const u = m ? m[0] : "";
+  const lines = (m ? s.replace(u, "\n") : s).split(/\r?\n/).map(v => v.trim()).filter(Boolean);
+  let t = lines.shift() || "";
+  if (!t && u) {
+    // 長いリンクには名前も入っている（…/maps/place/東京タワー/…）
+    let d = u;
+    try { d = decodeURIComponent(u); } catch (e) {}
+    const n = /\/maps\/place\/([^/@?]+)/.exec(d);
+    if (n && !P.latLng(n[1])) t = n[1].replace(/\+/g, " ");
+  }
+  return { t, u, n: lines.join("\n"), k: P.key(u), tags: [] };
+}
+const PLACES_STEP = 60;
+function PlacesPanel({ memos, onImport, onAdd, onWent, onOpen, onClose, tombs }) {
+  const h = React.createElement, P = knPlaces();
+  const [tab, setTab] = useState("todo");
+  const [q, setQ] = useState("");
+  const [tag, setTag] = useState("");
+  const [limit, setLimit] = useState(PLACES_STEP);
+  const [add, setAdd] = useState("");
+  const [imp, setImp] = useState(null);                 // null / {} 案内 / { lists, on } 読んだリスト
+  const [revive, setRevive] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const [tl, setTl] = useState(null);                   // 場所の鍵 → タイムラインで最後に行った時刻
+  useEffect(() => {
+    if (!P) return;
+    let live = true;
+    P.load().then(d => {
+      if (!live || !d) return;
+      const o = new Map();
+      d.visits.forEach(v => { if (!o.has(v.p) || o.get(v.p) < v.a) o.set(v.p, v.a); });
+      setTl(o);
+    }).catch(() => {});
+    const onKey = e => { if (e.key === "Escape" && !isImeEnter(e) && !e.isComposing) onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => { live = false; window.removeEventListener("keydown", onKey); };
+  }, []);
+  const all = useMemo(() => memos.filter(m => m.category === PLACE_CAT), [memos]);
+  const todo = all.filter(m => !m.done), done = all.filter(m => m.done);
+  const tags = useMemo(() => [...new Set(all.flatMap(m => m.tags || []))].sort(), [all]);
+  const seenAt = m => {
+    if (!tl) return "";
+    return memoPlaceKeys(m).map(k => tl.get(k) || "").sort().pop() || "";
+  };
+  const words = P ? q.split(/\s+/).map(P.norm).filter(Boolean) : [];
+  const list = (tab === "todo" ? todo.slice().sort((a, b) => (a.date || "9") < (b.date || "9") ? -1 : (a.date || "9") > (b.date || "9") ? 1 : b.createdAt - a.createdAt)
+    : done.slice().sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0) || b.createdAt - a.createdAt))
+    .filter(m => (!tag || (m.tags || []).includes(tag)) && (!words.length || words.every(w => P.norm(m.title + " " + htmlToText(m.body || "") + " " + (m.tags || []).join(" ")).includes(w))));
+  const visited = todo.filter(m => seenAt(m));
+  const wallMs = s => { const [y, mo, d, hh, mi] = s.split(/[- :]/).map(Number); return new Date(y, mo - 1, d, hh, mi).getTime(); };
+  const dayText = s => { const y = Number(s.slice(0, 4)); return (y === new Date().getFullYear() ? "" : y + "/") + Number(s.slice(5, 7)) + "/" + Number(s.slice(8, 10)); };
+  const read = async files => {
+    if (!files.length || busy) return;
+    setBusy(true); setMsg(null);
+    try {
+      const got = await P.readSaved(files);
+      if (got.lists.length) {
+        const want = got.lists.some(l => l.want);
+        setImp({ lists: got.lists, notMap: got.notMap, on: got.lists.map(l => !want || l.want) });
+        setRevive(false);
+      } else setMsg(got.timeline ? "これはタイムラインのファイルです。日記帳のカレンダーの下の「📍 行った場所の記録」で読み込んでください。"
+        : got.notMap ? "このファイルに、Googleマップの場所はありませんでした。" : "保存した場所が見つかりませんでした。「保存済み」を書き出した ZIP か、その中の CSV を選んでください。");
+    } catch (e) {
+      console.warn("[kininari] 場所の取り込み", e);
+      setMsg(P.message(e));
+    }
+    setBusy(false);
+  };
+  const plan = imp && imp.lists ? planPlaces(memos, tombs(), imp.lists.filter((l, i) => imp.on[i])) : null;
+  const count = plan ? plan.fresh.length + (revive ? plan.gone.length : 0) : 0;
+  const doAdd = () => {
+    if (!add.trim()) return;
+    const r = onAdd(placeFromText(add));
+    if (r) { setAdd(""); setTab("todo"); }
+  };
+  const row = m => {
+    const seen = !m.done && seenAt(m), note = htmlToText(m.body || "").replace(/\s+/g, " ").trim();
+    return h("li", { key: m.id, className: "pl-item" + (m.done ? " done" : "") },
+      h("label", { className: "pl-check", title: m.done ? "まだに戻す" : "行った" },
+        h("input", { type: "checkbox", checked: m.done, "aria-label": "「" + (m.title || "(無題)") + "」に行った", onChange: () => onWent([[m.id, m.done ? 0 : Date.now()]]) })),
+      h("div", { className: "pl-main" },
+        h("button", { type: "button", className: "pl-t", title: "メモを開く", onClick: () => onOpen(m.id) }, m.title || "(無題)"),
+        note && h("div", { className: "pl-n" }, note),
+        h("div", { className: "pl-m" },
+          m.done && h("label", { className: "pl-day" }, "行った日 ", h("input", {
+            type: "date", value: m.doneAt ? toDateInput(new Date(m.doneAt)) : "", max: toDateInput(new Date()),
+            onChange: e => {
+              const v = e.target.value;
+              if (!/^[12]\d{3}-\d{2}-\d{2}$/.test(v) || v > toDateInput(new Date())) return;
+              onWent([[m.id, v === toDateInput(new Date()) ? Date.now() : wallMs(v + " 12:00")]]);
+            }
+          })),
+          !m.done && m.date && h("span", { className: "pl-tag" }, "予定 " + fmtDate(m.date, m.time)),
+          (m.tags || []).map(t => h("span", { key: t, className: "pl-tag" }, "#" + t)),
+          seen && h("button", { type: "button", className: "pl-seen", onClick: () => onWent([[m.id, wallMs(seen)]]) }, dayText(seen) + " の記録あり → 行った"))),
+      h("a", { className: "pl-map", href: memoMapUrl(m), target: "_blank", rel: "noopener noreferrer" }, "地図"));
+  };
+  const picker = label => h("label", { className: "btn solid pl-file" + (busy ? " off" : "") }, busy ? "読んでいます…" : label,
+    h("input", { type: "file", multiple: true, disabled: busy, onChange: e => { const f = [...e.target.files]; e.target.value = ""; read(f); } }));
+  const importer = imp && h("div", { className: "pl-imp" },
+    !imp.lists ? h(React.Fragment, null,
+      h("ol", null,
+        h("li", null, h("a", { href: "https://takeout.google.com/", target: "_blank", rel: "noopener noreferrer" }, "Google データ エクスポート"), " を開き、「選択をすべて解除」を押します。"),
+        h("li", null, "「", h("b", null, "保存済み"), "」だけにチェックを入れて、エクスポートを作ります。"),
+        h("li", null, "届いたメールから ZIP をダウンロードして、下のボタンで選びます（解凍しなくて大丈夫です）。")),
+      h("p", { className: "ai-note" }, "もう一度取り込んでも、同じ場所は増えません。行きたい場所を足したら、また同じように取り込めます。"),
+      h("div", { className: "data-actions" }, picker("ファイルを選ぶ"), h("button", { type: "button", className: "btn ghost", onClick: () => { setImp(null); setMsg(null); } }, "やめる")))
+      : h(React.Fragment, null,
+        h("div", { className: "mini-label" }, "取り込むリスト"),
+        imp.lists.map((l, i) => h("label", { key: i, className: "check-toggle pl-list" },
+          h("input", { type: "checkbox", checked: imp.on[i], onChange: e => setImp({ ...imp, on: imp.on.map((v, j) => j === i ? e.target.checked : v) }) }),
+          l.name, h("b", null, l.items.length + "か所"))),
+        imp.notMap > 0 && h("p", { className: "ai-note" }, "地図ではないリスト " + imp.notMap + "つは、除いてあります。"),
+        plan.gone.length > 0 && h("label", { className: "check-toggle pl-list" },
+          h("input", { type: "checkbox", checked: revive, onChange: e => setRevive(e.target.checked) }), "前に消した " + plan.gone.length + "か所も入れる"),
+        h("p", { className: "pl-plan" }, "新しい場所 " + plan.fresh.length + "・もうある場所 " + plan.same),
+        h("div", { className: "data-actions" },
+          h("button", { type: "button", className: "btn solid", disabled: !count && !plan.link.size, onClick: () => {
+            if (onImport({ items: [...plan.fresh, ...(revive ? plan.gone.map(it => ({ ...it, back: true })) : [])], link: plan.link })) { setImp(null); setTab("todo"); setQ(""); setTag(""); setLimit(PLACES_STEP); }
+          } }, count ? count + "か所を取り込む" : plan.link.size ? "リンクだけ足す" : "新しい場所はありません"),
+          h("button", { type: "button", className: "btn ghost", onClick: () => setImp(null) }, "やめる"))),
+    msg && h("p", { className: "data-msg err", role: "alert" }, msg));
+  return h("div", { className: "modal-bg", onClick: onClose },
+    h("div", { className: "modal pl", role: "dialog", "aria-modal": "true", "aria-label": "行きたい場所", onClick: e => e.stopPropagation() },
+      h("div", { className: "modal-head" }, h("h2", null, "📍 行きたい場所"), h("button", { className: "modal-close", onClick: onClose, "aria-label": "閉じる" }, "×")),
+      h("div", { className: "modal-body pl-body" }, !P ? h("p", { className: "data-msg err" }, "部品が古いままです。ページを再読み込みしてください。") : h(React.Fragment, null,
+        importer || h(React.Fragment, null,
+          h("div", { className: "pl-add" },
+            h("input", { value: add, placeholder: "場所の名前か、地図のリンク", "aria-label": "行きたい場所を足す", onChange: e => setAdd(e.target.value),
+              onPaste: e => {
+                // 1行の欄に貼ると改行が消えて、名前と住所がつながってしまう
+                const s = (e.clipboardData && e.clipboardData.getData("text/plain") || "").trim();
+                if (!/\n/.test(s) || !/https?:\/\//.test(s) || add.trim()) return;
+                e.preventDefault();
+                if (onAdd(placeFromText(s))) setTab("todo");
+              },
+              onKeyDown: e => { if (e.key === "Enter" && !isImeEnter(e)) doAdd(); } }),
+            h("button", { type: "button", className: "btn solid", onClick: doAdd, disabled: !add.trim() }, "足す")),
+          h("button", { type: "button", className: "btn ghost pl-open", onClick: () => { setImp({}); setMsg(null); } }, "Googleマップに保存した場所を取り込む"),
+          visited.length > 0 && h("div", { className: "pl-banner" },
+            h("span", null, "タイムラインに、行った記録のある場所が " + visited.length + "か所あります"),
+            h("button", { type: "button", className: "btn", onClick: () => onWent(visited.map(m => [m.id, wallMs(seenAt(m))])) }, "まとめて「行った」にする"))),
+        all.length > 0 && h("div", { className: "pl-tabs", role: "group", "aria-label": "まだ・行った" },
+          [["todo", "まだ", todo.length], ["done", "行った", done.length]].map(([k, t, n]) => h("button", { key: k, type: "button", "aria-pressed": tab === k, onClick: () => { setTab(k); setLimit(PLACES_STEP); } }, t, h("b", null, n)))),
+        all.length > 8 && h("div", { className: "pl-find" },
+          h("input", { type: "search", value: q, placeholder: "場所を検索", "aria-label": "場所を検索", onChange: e => { setQ(e.target.value); setLimit(PLACES_STEP); } }),
+          tags.length > 0 && h("select", { value: tags.includes(tag) ? tag : "", "aria-label": "タグで絞り込む", onChange: e => { setTag(e.target.value); setLimit(PLACES_STEP); } },
+            h("option", { value: "" }, "タグ: すべて"), tags.map(t => h("option", { key: t, value: t }, "#" + t)))),
+        list.length > 0 ? h("ul", { className: "pl-items" }, list.slice(0, limit).map(row))
+          : h("p", { className: "ai-note" }, !all.length ? "まだありません。上の欄に名前かリンクを入れるか、Googleマップに保存した場所を取り込んでください。分類が「行きたい」のメモも、ここに並びます。"
+            : words.length || tag ? "見つかりませんでした。" : tab === "todo" ? "まだ行っていない場所はありません。" : "行った場所にチェックを付けると、ここに並びます。"),
+        list.length > limit && h("button", { type: "button", className: "btn ghost", onClick: () => setLimit(n => n + PLACES_STEP * 2) }, "ほか" + (list.length - limit) + "か所を見る")))));
+}
 /* 集中復習。1件ずつ出して「覚えた / まだ / あとで」で答える。
    スマホでも押しやすいよう、ボタンは大きめの横並びにしている。 */
 function ReviewFocus({ memo, index, total, onAnswer, onClose }) {
@@ -7092,6 +7328,7 @@ function App() {
   const [aiOpen, setAiOpen] = useState(false);
   const [dataOpen, setDataOpen] = useState(false);
   const [calOpen, setCalOpen] = useState(false);
+  const [placesOpen, setPlacesOpen] = useState(false);   // 行きたい場所の一覧（v61）
   // ノート表示（端末ごとの設定。同期しない）。v45 から既定はノート表示。
   // 前の版で「カード表示」を覚えていた端末も、一度だけノート表示に切り替える（ノート表示を標準に、
   // という希望のため）。切り替えた印（viewV45）を残すので、そのあと自分でカード表示を選べばそのまま
@@ -7503,12 +7740,21 @@ function App() {
           return;
         }
       }
+      // Googleマップの「共有」から届いた場所（v61）。もう一覧にあれば足さない
+      if (!nonce && clip.c === PLACE_CAT && knPlaces() && knPlaces().isMap(url)) {
+        const had = placeFinder(curMemos)({ t: title, k: knPlaces().key(url), u: url });
+        if (had) {
+          showDup(had);
+          return;
+        }
+      }
       let madeFolder = null;   // このクリップのために作ったフォルダ（取り消すときに一緒に片付ける）
       if (fname) {
-        let found = findFolderByName(curFolders, fname);
+        const spot = fname === PLACE_FOLDER;
+        let found = spot ? findPlaceFolder(curFolders) : findFolderByName(curFolders, fname);
         if (!found) {
           found = normalizeFolder({
-            id: uid(),
+            id: spot ? PLACE_FOLDER_ID : uid(),
             name: fname,
             parentId: null,
             pinned: false,
@@ -8621,6 +8867,61 @@ function App() {
       () => setToast({ title: "メモとカレンダーの予定を削除しました", body: "" }),
       () => setToast({ title: "カレンダーの予定が残っています", body: `メモは削除しましたが、予定「${name}」を消せませんでした。Googleカレンダーを開いて消してください。` }));
   };
+  /* 行きたい場所（v61） */
+  /** 場所をメモにして足す。{ items, link:メモのid → 足すリンク }。保存できたら true */
+  const importPlaces = ({ items, link }) => {
+    const base = editBase(), now = Date.now();
+    let fs = base.folders, made = null;
+    let folder = items.length ? findPlaceFolder(fs) : null;
+    if (items.length && !folder) {
+      folder = normalizeFolder({ id: PLACE_FOLDER_ID, name: PLACE_FOLDER, parentId: null, pinned: false, createdAt: now }, fs.length);
+      fs = [...fs, folder];
+      made = folder.id;
+    }
+    const added = items.map((it, i) => placeMemo(it, folder.id, now - i, it.back));   // ファイルの順に並ぶように、少しずつ古くする
+    const back = new Set(items.filter(it => it.back).map(it => it.id));
+    const old = link && link.size ? base.memos.map(m => link.has(m.id) ? { ...m, links: [...(m.links || []), link.get(m.id)] } : m) : base.memos;
+    if (!persist([...added, ...old], fs, { atomic: true, base })) return false;
+    if (made) back.add(made);                              // 前に消したフォルダを作り直した
+    if (back.size) tombstonesSet(tombstonesGet().filter(t => !back.has(t.id)));
+    setToast(items.length ? {
+      title: items.length === 1 ? "行きたい場所に足しました" : items.length + "か所を取り込みました",
+      body: items.length === 1 ? added[0].title : "フォルダ「" + folder.name + "」に入れました",
+      action: { label: "取り消す", run: () => undoPlaces(added.map(m => m.id), made) }
+    } : { title: link.size + "件のメモに、地図のリンクを足しました", body: "" });
+    return true;
+  };
+  const undoPlaces = (ids, folderId) => {
+    const base = editBase(), gone = new Set(ids);
+    const ms = base.memos.filter(m => !gone.has(m.id));
+    let fs = base.folders;
+    if (folderId && !ms.some(m => m.notebookId === folderId) && !fs.some(f => f.parentId === folderId)) {
+      fs = fs.filter(f => f.id !== folderId);
+      gone.add(folderId);
+    }
+    tombstonesAdd([...gone]);
+    if (persistRef.current(ms, fs, { base })) setToast({ title: "取り消しました", body: "" });
+  };
+  const addPlace = it => {
+    if (!it.t && !it.u) return false;
+    const had = placeFinder(editBase().memos)(it);
+    if (had) {
+      setToast({ title: "もう一覧にあります", body: had.title });
+      return true;
+    }
+    if (!it.t) it.t = "名前のない場所";
+    return importPlaces({ items: [{ ...it, id: uid(), back: true }], link: null });   // 手で足したものは、ふつうのメモと同じ（消した場所と同じでも足せる）
+  };
+  /** 行った／まだ。list: [[id, 行った時刻（0 ならまだに戻す）]] */
+  const wentPlaces = list => {
+    const at = new Map(list);
+    saveMemos(ms => ms.map(m => {
+      if (!at.has(m.id)) return m;
+      const o = { ...m, done: at.get(m.id) > 0 };
+      if (o.done) o.doneAt = at.get(m.id);else delete o.doneAt;
+      return o;
+    }));
+  };
   const applyTag = (id, tag) => saveMemo(id, m => ({ ...m, tags: [...new Set([...(m.tags || []), tag])] }));
   const applyAllTags = map => saveMemos(list => list.map(m => map[m.id] ? {
     ...m,
@@ -8834,6 +9135,12 @@ function App() {
   }, React.createElement(BellIcon, {
     on: notifyOn
   })), React.createElement("button", {
+    className: "data-btn",
+    onClick: () => setPlacesOpen(true),
+    title: "行きたい場所",
+    "aria-label": "行きたい場所"
+  }, React.createElement("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.7", strokeLinecap: "round", strokeLinejoin: "round" },
+    React.createElement("path", { d: "M12 21s7-6.2 7-11.5A7 7 0 0 0 5 9.5C5 14.8 12 21 12 21z" }), React.createElement("circle", { cx: "12", cy: "9.5", r: "2.5" }))), React.createElement("button", {
     className: "data-btn",
     onClick: () => setCalOpen(true),
     "aria-label": "Google\u30AB\u30EC\u30F3\u30C0\u30FC\u306E\u4E88\u5B9A"
@@ -9130,6 +9437,7 @@ function App() {
       "aria-label": "分類で絞り込む",
       onChange: e => setCatFilter(e.target.value)
     }, React.createElement("option", { value: "all" }, "分類: すべて"), CATEGORIES.map(c => React.createElement("option", { key: c.key, value: c.key }, c.key))),
+    catFilter === PLACE_CAT && React.createElement("button", { type: "button", className: "pl-link", onClick: () => setPlacesOpen(true) }, "📍 一覧で見る"),
     (allTags.length > 0 || tagFilter) && React.createElement("select", {
       value: tagFilter || "",
       title: "タグで絞り込む",
@@ -9391,7 +9699,11 @@ function App() {
     onClick: () => setCatFilter(p => p === c.key ? "all" : c.key)
   }, React.createElement("span", {
     className: "dot"
-  }), c.key))), allTags.length > 0 && React.createElement("div", {
+  }), c.key))), catFilter === PLACE_CAT && React.createElement("button", {
+    type: "button",
+    className: "pl-link",
+    onClick: () => setPlacesOpen(true)
+  }, "📍 行きたい場所の一覧で見る（まだ・行った／Googleマップから取り込み）"), allTags.length > 0 && React.createElement("div", {
     className: "filters tags-row"
   }, tagFilter && React.createElement("button", {
     className: "f tag on",
@@ -9521,6 +9833,17 @@ function App() {
     onGdDisconnect: gdDisconnect
   }), calOpen && React.createElement(CalendarPanel, {
     onClose: () => setCalOpen(false)
+  }), placesOpen && React.createElement(PlacesPanel, {
+    memos: memos,
+    tombs: tombstonesGet,
+    onImport: importPlaces,
+    onAdd: addPlace,
+    onWent: wentPlaces,
+    onOpen: id => {
+      setPlacesOpen(false);
+      setNoteOverlay(id);
+    },
+    onClose: () => setPlacesOpen(false)
   }), focusQueue && !focusMemo && React.createElement("div", {
     className: "rf-back",
     onClick: closeFocus
@@ -10089,6 +10412,47 @@ button.gcal { cursor:pointer; font-family:inherit; }
 .cal-when { font-size:11.5px; color:var(--soft); }
 .cal-title { font-size:14.5px; color:var(--ink); text-decoration:none; word-break:break-word; }
 .cal-title:hover { color:var(--blue); text-decoration:underline; }
+/* 行きたい場所（v61） */
+.modal.pl { max-width:600px; }
+.pl-body { gap:12px; }
+.pl-body > * { flex:none; }
+.pl-add, .pl-find { display:flex; gap:8px; }
+.pl-add input, .pl-find input { flex:1; min-width:0; border:1px solid var(--line); border-radius:10px; background:#fff; color:var(--ink); padding:9px 11px; font:inherit; font-size:16px; }
+.pl-find select { max-width:42%; border:1px solid var(--line); border-radius:10px; background:#fff; color:var(--ink); padding:6px 8px; font:inherit; font-size:13px; }
+.pl-open { width:100%; }
+.pl-banner { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; border:1px solid #c9d8c6; background:#eef4ea; border-radius:11px; padding:9px 12px; font-size:13px; }
+.pl-tabs { display:flex; gap:7px; }
+.pl-tabs button { flex:1; min-height:38px; border:1px solid var(--line); background:#fff; color:var(--soft); border-radius:10px; font:inherit; font-size:14px; cursor:pointer; }
+.pl-tabs button b { margin-left:6px; }
+.pl-tabs button[aria-pressed="true"] { background:var(--ink); border-color:var(--ink); color:#f6efdf; font-weight:700; }
+.pl-items { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:7px; }
+.pl-item { display:flex; align-items:flex-start; gap:4px; border:1px solid var(--line); background:#fff; border-radius:11px; padding:6px 10px 8px 4px; }
+.pl-check { flex:none; display:grid; place-items:center; width:38px; height:38px; cursor:pointer; }
+.pl-check input { width:19px; height:19px; margin:0; accent-color:var(--green); cursor:pointer; }
+.pl-main { flex:1; min-width:0; padding-top:6px; }
+.pl-t { display:block; width:100%; border:none; background:none; padding:2px 0; text-align:left; font:inherit; font-size:15px; line-height:1.4; color:var(--ink); overflow-wrap:anywhere; cursor:pointer; }
+.pl-t:hover { color:var(--red-d); text-decoration:underline; }
+.pl-item.done .pl-t { color:var(--soft); }
+.pl-n { font-size:12.5px; color:var(--soft); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pl-m { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; font-size:12px; color:var(--soft); }
+.pl-m:not(:empty) { margin-top:3px; }
+.pl-day input { border:1px solid var(--line); border-radius:7px; background:#fff; color:var(--ink); padding:3px 6px; font:inherit; font-size:12.5px; }
+.pl-banner .btn { background:#fff; color:#3c6440; border-color:#a9c2a4; }
+.pl-imp a { color:#2f6f9f; }
+.pl-seen { border:1px solid #a9c2a4; background:#eef4ea; color:#3c6440; border-radius:999px; padding:5px 11px; font:inherit; font-size:12px; text-align:left; cursor:pointer; }
+.pl-map { flex:none; margin-top:6px; border:1px solid var(--line); border-radius:9px; padding:6px 11px; font-size:12.5px; color:var(--blue); text-decoration:none; }
+.pl-map:hover { border-color:var(--blue); }
+.pl-imp { display:flex; flex-direction:column; gap:10px; border:1px solid var(--line); background:var(--card); border-radius:12px; padding:12px 14px; font-size:14px; }
+.pl-imp ol { margin:0; padding-left:1.4em; display:flex; flex-direction:column; gap:5px; }
+.pl-imp p { margin:0; }
+.pl-list { min-height:32px; font-size:14px; color:var(--ink); }
+.pl-list b { font-weight:400; font-size:12.5px; color:var(--soft); }
+.pl-plan { font-weight:700; }
+.pl-file { position:relative; overflow:hidden; cursor:pointer; }
+.pl-file.off { opacity:.6; cursor:default; }
+.pl-file input { position:absolute; inset:0; opacity:0; cursor:pointer; font-size:0; }
+.pl-file:focus-within { outline:2px solid var(--blue); outline-offset:2px; }
+.pl-link { align-self:flex-start; border:1px solid #a9c2a4; background:#eef4ea; color:#3c6440; border-radius:999px; padding:6px 13px; font:inherit; font-size:12.5px; cursor:pointer; text-align:left; }
 
 /* ---- responsive: mobile + PC 両用 ---- */
 @media (min-width:720px) {
