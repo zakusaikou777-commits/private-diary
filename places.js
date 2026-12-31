@@ -56,6 +56,7 @@ P.isMap = u => {
 P.key = u => {
   if (!P.isMap(u)) return "";
   const o = parseUrl(u);
+  if (/^\/maps\/dir(\/|$)/.test(o.pathname)) return "";    // 道順。出発地と行き先が入っていて、どこの場所とも決められない
   let s = o.href;
   try { s = decodeURIComponent(s); } catch (e) {}
   let m = /0x[0-9a-f]+:(0x[0-9a-f]+)/i.exec(s);
@@ -68,6 +69,11 @@ P.key = u => {
   m = /\/maps\/(?:search|place)\/([^/?]+)/.exec(s) || /[?&](?:q|query)=([^&]+)/.exec(s);
   const ll = m && P.latLng(m[1].replace(/\+/g, ""));
   return ll ? llKey(ll, 5) : "";
+};
+/** メモのリンク → 場所の鍵。いくつもの場所のリンクがあるメモ（旅行の計画など）は、どこか1つの場所とはみなさない（v62） */
+P.keysOf = links => {
+  const ks = [...new Set((links || []).map(P.key).filter(Boolean))], short = ks.filter(k => k[0] === "s").length;
+  return short > 1 || ks.length - short > 1 ? [] : ks;
 };
 /** 題名で比べるときの形（全角・半角、大文字・小文字、空白の違いを無くす） */
 P.norm = t => String(t == null ? "" : t).normalize("NFKC").toLowerCase().replace(/\s+/g, "");
@@ -102,7 +108,7 @@ async function zipList(blob) {
     }
     const name = new TextDecoder().decode(new Uint8Array(d.buffer, d.byteOffset + q + 46, nl));
     const locked = d.getUint16(q + 8, true) & 1, method = d.getUint16(q + 10, true);
-    if (!/\/$/.test(name) && !locked && (method === 0 || method === 8)) out.push({ name, size: usize, async stream() {
+    if (!/\/$/.test(name) && !locked && (method === 0 || method === 8)) out.push({ name, size: usize, zip: true, async stream() {
       const h = await view(at, 30), a = at + 30 + h.getUint16(26, true) + h.getUint16(28, true);
       const raw = blob.slice(a, a + csize).stream();
       if (!method) return raw;
@@ -170,7 +176,10 @@ function savedCsv(name, s) {
   const head = at >= 0 ? rows[at].map(v => v.trim().toLowerCase()) : [];
   const col = re => head.findIndex(v => re.test(v));
   const link = r => r.findIndex(v => /^https?:\/\//i.test(v.trim()));
-  if (at < 0 && !rows.some(r => link(r) >= 0)) return null;
+  if (at < 0) {
+    at = rows.findIndex(r => link(r) >= 0) - 1;          // 見出しが読めないときは、リンクのある最初の行から（その前は見出しや説明）
+    if (at < -1) return null;
+  }
   const iu = col(/^url$/), it = Math.max(0, col(/^(title|name|タイトル|名前|名称)$/)), inote = col(/^(note|notes|メモ|ノート)$/), ic = col(/^(comment|comments|コメント)$/), ig = col(/^(tag|tags|タグ)$/);
   const items = [];
   let maps = 0, other = 0;
@@ -203,6 +212,7 @@ P.readSaved = async files => {
   let notMap = 0, timeline = false;
   for (const e of await P.open(files)) {
     const nm = e.name.toLowerCase();
+    if (e.zip && !/\.(csv|json|geojson)$/.test(nm)) continue;      // 全部入りの ZIP には、写真や動画も入っている
     if (/\.(html?|pdf|png|jpe?g|txt|ics|vcf)$/.test(nm)) continue;
     let got = null;
     const h = await headText(e, 4096);
@@ -268,7 +278,7 @@ const two = n => String(n).padStart(2, "0");
 P.wall = (s, off) => {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(String(s || ""));
   const has = typeof off === "number" && isFinite(off);
-  if (m && !has && m[3] !== "Z") return m[1] + " " + m[2];
+  if (m && (!m[3] || !has && m[3] !== "Z")) return m[1] + " " + m[2];
   const t = m ? Date.parse(s) : /^\d{12,14}$/.test(String(s)) ? Number(s) : NaN;
   if (isNaN(t)) return "";
   if (has) return new Date(t + off * 60000).toISOString().slice(0, 16).replace("T", " ");
@@ -308,6 +318,7 @@ P.readTimeline = async (files, onPart) => {
   const got = { files: [], places: {}, count: 0, saved: false }, list = [];
   for (const e of await P.open(files)) {
     if (/\.csv$/i.test(e.name)) { got.saved = true; continue; }
+    if (e.zip && !/\.json$/i.test(e.name)) continue;
     // 前の書き出しには、位置の生の記録（とても大きい）と、直した跡の記録も入っている。訪れた場所は無いので読まない
     if (!/\.json$/i.test(e.name) && /\.\w{1,5}$/.test(e.name) || /(^|\/)(records|settings|timeline edits)\.json$/i.test(e.name)) continue;
     list.push(e);
@@ -391,7 +402,9 @@ const run = async (mode, fn) => {
     });
   } finally { db.close(); }
 };
-const mark = v => { try { if (v) localStorage.setItem(P.MARK, String(v)); else localStorage.removeItem(P.MARK); } catch (e) {} };
+const mark = v => { try { if (v) localStorage.setItem(P.MARK, v); else localStorage.removeItem(P.MARK); return true; } catch (e) { return false; } };
+const stamp = () => Date.now() + "-" + Math.random().toString(36).slice(2, 7).padEnd(5, "0");   // 続けて保存しても、必ず前と違う値にする（同じ値だとほかのタブに伝わらない）
+const FULL = "この端末に保存できませんでした。空き容量を確かめて、もう一度お試しください";
 /** 取り込んだ記録 { visits:[{ a:着いた, b:出た, p:場所の鍵, x:時刻なし }], places:{ 鍵:{ id, la, lo, ty:'home'|'work', n } }, names:{ 鍵:{ n:付けた名前, h:出さない } } }。無ければ null */
 P.load = async () => {
   if (!has()) return null;
@@ -399,11 +412,18 @@ P.load = async () => {
   return o && Array.isArray(o.visits) ? { ...o, places: o.places || {}, names: o.names || {} } : null;
 };
 P.save = async data => {
+  // 印が書けないと、次に開いたときに記録が見えない。初めてのときは先に書いて、書けることを確かめる（v62）
+  const first = !has();
+  if (first && !mark(stamp())) throw err(FULL);
   try { await run("readwrite", s => s.put(data, "main")); }
-  catch (e) { throw err("この端末に保存できませんでした。空き容量を確かめて、もう一度お試しください"); }
-  mark(Date.now() + "-" + Math.random().toString(36).slice(2, 7));   // 続けて保存しても、必ず前と違う値にする（同じ値だとほかのタブに伝わらない）
+  catch (e) { if (first) mark(""); throw err(FULL); }
+  mark(stamp());
 };
-P.clear = async () => { await run("readwrite", s => s.clear()); mark(""); };
+P.clear = async () => { await run("readwrite", s => s.clear()); mark(""); try { localStorage.removeItem(SKIP); } catch (e) {} };
+/** 「まだ」に戻した場所を、同じ記録でまたすすめないための控え: メモの id → そのときの最後の記録（v62） */
+const SKIP = "nk:placeSkip";
+P.skips = () => { try { const o = JSON.parse(localStorage.getItem(SKIP) || "{}"); return o && typeof o === "object" ? o : {}; } catch (e) { return {}; } };
+P.setSkip = (id, at) => { const o = P.skips(); if (at) o[id] = at; else if (id in o) delete o[id]; else return; try { localStorage.setItem(SKIP, JSON.stringify(o)); } catch (e) {} };
 /** 場所の名前。付けた名前 → 自宅・職場 → saved（気になり帳の題名） → ファイルにあった名前 → "" */
 P.nameOf = (data, k, saved) => {
   const n = data.names[k], p = data.places[k] || {};

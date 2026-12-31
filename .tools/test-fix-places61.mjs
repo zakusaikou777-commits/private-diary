@@ -1,5 +1,5 @@
 /* ============================================================
-   気になり帳「行きたい場所」と、日記帳「行った場所」（v61）
+   気になり帳「行きたい場所」と、日記帳「行った場所」（v61・v62）
      node .tools/test-fix-places61.mjs         … 全部（30秒ほど。節ごとに並べて動かす）
      node .tools/test-fix-places61.mjs u k2    … 名前に含む節だけ
 
@@ -9,6 +9,7 @@
    k3 2台（見本の Drive で同期）: 別々に取り込んでも1つ・「行った」が残る・消したものは戻らない    k4 違うファイル・スマホの幅
    d1 日記帳: その日に行った場所・名前を付ける・本文に入れる・まとめて書く   d2 記録の一覧・読み直し・全部消す・別のタブ・Drive へ送らない
    d3 ロック中・スマホの幅    s1 スマホの「共有」から
+   u3 k5 k6 d4 s2 … 見直しで見つけた間違い（v62）
    ============================================================ */
 process.env.TZ = "Asia/Tokyo";
 import zlib from "node:zlib";
@@ -202,27 +203,27 @@ section("u2 部品: ZIP・タイムラインの3つの形・大きいファイ�
 });
 
 section("k1 気になり帳: 取り込み", async (ok) => {
-  const ctx = await device(notes([memo("m1", "喫茶 ソワレ"), memo("m2", "東京タワー", { category: "メモ", links: [link(TOWER, "東京タワー")] }), memo("m3", "ふつうのメモ", { category: "メモ" })]));
+  const ctx = await device(notes([memo("m1", "喫茶 ソワレ"), memo("m2", "東京のタワー", { links: [link(TOWER, "東京タワー")] }), memo("m3", "ふつうのメモ", { category: "メモ" })]));
   const p = await open(ctx, "kininari.html");
   await openList(p);
-  ok(same(await text(p, ".pl-t"), ["喫茶 ソワレ"]), "分類が「行きたい」のメモが並ぶ", await text(p, ".pl-t"));
+  ok(same(await text(p, ".pl-t"), ["喫茶 ソワレ", "東京のタワー"]), "分類が「行きたい」のメモが並ぶ", await text(p, ".pl-t"));
   await pick(p, file("takeout-20261224.zip", takeout(), "application/zip"));
   await p.waitForSelector(".pl-plan");
   ok(same(await p.$$eval(".pl-list input", (e) => e.map((x) => x.checked)), [true, false]), "「行ってみたい」だけにチェックが入っている");
   ok(/新しい場所 2・もうある場所 1/.test(await p.textContent(".pl-plan")), "もうある場所（リンクが同じ）は数えない", await p.textContent(".pl-plan"));
   await p.locator(".pl-list", { hasText: "京都" }).locator("input").check();
   ok(/新しい場所 2・もうある場所 2/.test(await p.textContent(".pl-plan")), "題名が同じもの（空白の違い）も、もうある", await p.textContent(".pl-plan"));
-  ok((await wish(p)).length === 1, "押すまでは足さない");
+  ok((await wish(p)).length === 2, "押すまでは足さない");
   await btn(p, "2か所を取り込む").click();
-  await until(async () => (await wish(p)).length === 3);
+  await until(async () => (await wish(p)).length === 4);
   let d = await data(p);
   const sushi = d.memos.find((m) => /寿司処/.test(m.title)), folder = d.notebooks.find((f) => f.name === "行きたい場所");
   ok(folder && sushi.notebookId === folder.id && sushi.category === "行きたい" && !sushi.done, "フォルダ「行きたい場所」に入る", [folder, sushi]);
   ok(same(sushi.links, [link(SUSHI, "寿司処")]) && /予約がいる<br>2週間前から<br>おすすめ/.test(sushi.body), "リンクとメモの文", sushi);
   ok(sushi.id === "gp-c_" + SUSHI.toString(16) && sushi.updatedAt === 1, "id は場所の番号から決まる", [sushi.id, sushi.updatedAt]);
   ok(same(d.memos.find((m) => m.id === "m1").links, [link(CAFE, "喫茶ソワレ")]), "題名で見つけたメモには、地図のリンクを足す", d.memos.find((m) => m.id === "m1"));
-  ok(d.memos.find((m) => m.id === "m2").category === "メモ" && d.memos.length === 5, "ほかの分類のメモは変えない", d.memos.length);
-  ok(same(await text(p, ".pl-t"), ["寿司処 \"はま\", 本店", "ドロップされたピン", "喫茶 ソワレ"]), "ファイルの順に並ぶ", await text(p, ".pl-t"));
+  ok(d.memos.find((m) => m.id === "m2").title === "東京のタワー" && d.memos.length === 5, "もうある場所の題名は変えない", d.memos.length);
+  ok(same(await text(p, ".pl-t"), ["寿司処 \"はま\", 本店", "ドロップされたピン", "喫茶 ソワレ", "東京のタワー"]), "ファイルの順に並ぶ", await text(p, ".pl-t"));
   // もう一度
   await pick(p, file("a.zip", takeout())); await p.waitForSelector(".pl-plan");
   await p.locator(".pl-list", { hasText: "京都" }).locator("input").check();
@@ -230,7 +231,7 @@ section("k1 気になり帳: 取り込み", async (ok) => {
   await btn(p, "やめる").click();
   // 取り消す
   await p.locator(".toast button", { hasText: "取り消す" }).click();
-  await until(async () => (await wish(p)).length === 1);
+  await until(async () => (await wish(p)).length === 2);
   d = await data(p);
   ok(d.memos.length === 3 && d.notebooks.length === 0, "取り消すと、作ったフォルダごと元に戻る", [d.memos.length, d.notebooks]);
   // 前に消した場所
@@ -238,7 +239,7 @@ section("k1 気になり帳: 取り込み", async (ok) => {
   ok(/新しい場所 0/.test(await p.textContent(".pl-plan")) && (await text(p, ".pl-list")).some((t) => /前に消した 2か所も入れる/.test(t)), "前に消した場所は、勝手に戻さない（CSV を直接選んでも読める）", await text(p, ".pl-list"));
   await p.locator(".pl-list", { hasText: "前に消した" }).locator("input").check();
   await btn(p, "2か所を取り込む").click();
-  await until(async () => (await wish(p)).length === 3);
+  await until(async () => (await wish(p)).length === 4);
   ok(await p.evaluate(() => !JSON.parse(localStorage.getItem("kininari:deleted:v1") || "[]").some((t) => /^gp-/.test(t.id))), "選べば戻せて、消した記録も片付く");
   // 別のリストだけを、タグ付きで
   await p.evaluate(() => { const o = JSON.parse(localStorage.getItem("kininari:data:v2")); o.memos = o.memos.filter((m) => m.id !== "m1" && m.id !== "m2"); o.notebooks[0].name = "旅先"; localStorage.setItem("kininari:data:v2", JSON.stringify(o)); });
@@ -486,6 +487,118 @@ section("s1 スマホの「共有」から", async (ok) => {
   ok(/新しい場所 2・もうある場所 1/.test(await p.textContent(".pl-plan")), "共有で入れた場所は「もうある」になる", await p.textContent(".pl-plan"));
   await btn(p, "2か所を取り込む").click(); await until(async () => (await wish(p)).length === 4);
   ok(same((await wish(p)).find((x) => x.title === "東京タワー").links, ["https://maps.app.goo.gl/Abc123", link(TOWER, "東京タワー")]), "共有の短いリンクに、場所の番号の入ったリンクを足す（タイムラインと突き合わせられるように）");
+  await ctx.close();
+});
+
+section("u3 部品: 見直し（v62）", async (ok) => {
+  const ctx = await device(), p = await open(ctx, "diary.html");
+  const r = await p.evaluate(({ a, b }) => ({
+    dir: NKPlaces.key("https://www.google.com/maps/dir/a/b/data=!4m2!1m1!1s0x1:0xabc!1m1!1s0x1:0xdef"),
+    wall: [NKPlaces.wall("2026-12-24T10:05:00", 540), NKPlaces.wall("2026-12-24T10:05:00.123", -300)],
+    one: [[a], [a, "https://maps.app.goo.gl/x1"], [a, b], ["https://maps.app.goo.gl/x1", "https://maps.app.goo.gl/x2"], [a, a, "https://example.com/"], []].map((l) => NKPlaces.keysOf ? NKPlaces.keysOf(l) : null)
+  }), { a: link(CAFE, "喫茶"), b: link(SUSHI, "寿司") });
+  ok(r.dir === "", "道順のリンクは、出発地を場所とみなさない", r.dir);
+  ok(same(r.wall, ["2026-12-24 10:05", "2026-12-24 10:05"]), "時差の書いていない時刻は、そのまま読む", r.wall);
+  const c = "c:" + CAFE.toString(16);
+  ok(same(r.one, [[c], [c, "s:x1"], [], [], [c], []]), "1つの場所のメモだけ、場所の鍵を持つ（いくつもの場所のリンクがあるメモは持たない）", r.one);
+  const run = (files) => p.evaluate(async (files) => {
+    const read = []; const fs = files.map((f) => new File([Uint8Array.from(atob(f.b), (c) => c.charCodeAt(0))], f.n)), dec = TextDecoder.prototype.decode;
+    let n = 0; TextDecoder.prototype.decode = function (b, o) { n += b ? b.byteLength : 0; return dec.call(this, b, o); };
+    try { return { ...(await NKPlaces.readSaved(fs)), n }; } catch (e) { return { err: String(e) }; } finally { TextDecoder.prototype.decode = dec; }
+  }, files.map((f) => ({ n: f.name, b: f.buffer.toString("base64") })));
+  const noHead = await run([file("行きたい.csv", `名称,リンク\n東京タワー,${link(TOWER, "東京タワー")}\n`)]);
+  ok(noHead.lists && noHead.lists.length === 1 && noHead.lists[0].items.length === 1, "見出しに URL の無い CSV でも、見出しの行を場所にしない", noHead.lists && noHead.lists[0].items);
+  const big = await run([file("t.zip", zip([["Takeout/Google フォト/a.mp4", Buffer.alloc(3e6, 65)], ["Takeout/ドライブ/メモ", Buffer.alloc(3e6, 66)], ["Takeout/保存済み/行ってみたい.csv", WANT]]))]);
+  ok(big.lists && big.lists.length === 1 && big.n < 200000, "全部入りの ZIP でも、写真や動画の中身は読まない", [big.lists && big.lists.length, big.n]);
+  await ctx.close();
+});
+
+section("k5 気になり帳: 同じ名前・いくつもの場所のメモ（v62）", async (ok) => {
+  const B1 = 0x1111111111111111n, B2 = 0x2222222222222222n;
+  const ctx = await device(notes([memo("s", "スターバックス"), memo("trip", "京都旅行の計画", { links: [link(CAFE, "喫茶"), link(SUSHI, "寿司")] }), memo("n", "東京の地図", { category: "メモ", links: [link(TOWER, "東京タワー")] })]));
+  const p = await open(ctx, "kininari.html"); await openList(p);
+  const csv = "Title,Note,URL\n" + [["スターバックス", B1], ["スターバックス", B2], ["喫茶ソワレ", CAFE], ["東京タワー", TOWER]].map(([t, c]) => `${t},,${link(c, t)}`).join("\n");
+  await pick(p, file("行ってみたい.csv", csv)); await p.waitForSelector(".pl-plan");
+  ok(/新しい場所 3・もうある場所 1/.test(await p.textContent(".pl-plan")), "同じ名前の別の店・まとめのメモにある場所・ほかの分類のメモにある場所も、足せる", await p.textContent(".pl-plan"));
+  await p.locator(".pl-imp .btn.solid").click(); await until(async () => (await wish(p)).length === 5);
+  const w = await wish(p), star = w.filter((m) => m.title === "スターバックス").map((m) => m.links.length === 1 && m.links[0]).sort();
+  ok(same(star, [link(B1, "スターバックス"), link(B2, "スターバックス")]), "同じ名前の店が、2つとも残る", star);
+  ok(w.find((m) => m.id === "trip").links.length === 2, "まとめのメモには、手を付けない");
+  await pick(p, file("行ってみたい.csv", csv)); await p.waitForSelector(".pl-plan");
+  ok(/新しい場所 0・もうある場所 4/.test(await p.textContent(".pl-plan")), "もう一度取り込んでも増えない", await p.textContent(".pl-plan"));
+  ok(p.errs.length === 0, "エラーなし", p.errs);
+  await ctx.close();
+});
+
+section("k6 気になり帳: 日付を打つ・まだに戻す・カード表示（v62）", async (ok) => {
+  const ctx = await device({ ...notes([memo("t", "東京タワー", { links: [link(TOWER, "東京タワー")] }), memo("a", "A", { done: true, doneAt: NOON - 864e5 }), memo("b", "B", { done: true, doneAt: NOON - 2 * 864e5 })]), "kininari:note:view": '"card"' }, { contextOptions: { locale: "en-US" } });
+  const d = await open(ctx, "diary.html"); await loadTl(d, file("Timeline.json", ANDROID)); await d.close();
+  const p = await open(ctx, "kininari.html"); await openList(p);
+  await until(async () => !!(await p.$(".pl-banner")));
+  await btn(p, "まとめて「行った」にする").click(); await until(async () => (await wish(p)).find((m) => m.id === "t").done);
+  await p.locator(".pl-tabs button", { hasText: "行った" }).click();
+  await p.click('input[aria-label="「東京タワー」に行った"]'); await until(async () => !(await wish(p)).find((m) => m.id === "t").done);
+  await sleep(100);
+  ok(!(await p.$(".pl-banner")), "「まだ」に戻した場所を、同じ記録でまたすすめない", await text(p, ".pl-banner"));
+  await p.reload(); await p.waitForSelector('button[aria-label="行きたい場所"]'); await openList(p); await sleep(400);
+  ok(!(await p.$(".pl-banner")) && !(await p.$(".pl-seen")), "開き直しても、すすめない", await text(p, ".pl-seen"));
+  await p.locator(".pl-tabs button", { hasText: "行った" }).click();
+  const at = async (id) => new Date((await wish(p)).find((m) => m.id === id).doneAt + 9 * 3600e3).toISOString().slice(0, 10);
+  await p.locator(".pl-item", { hasText: /^B/ }).locator("input[type=date]").click({ position: { x: 8, y: 8 } });
+  await p.keyboard.type("11032025", { delay: 40 }); await p.keyboard.press("Tab");
+  await until(async () => (await at("b")) === "2025-11-03", 2500);
+  ok((await at("b")) === "2025-11-03", "行った日を、キーボードで打てる", await at("b"));
+  await p.locator(".pl-item", { hasText: /^A/ }).locator("input[type=date]").fill("2026-10-10"); await p.keyboard.press("Escape");
+  ok(await until(async () => (await at("a")) === "2026-10-10", 2500), "直してすぐ Esc で閉じても、日付が残る", await at("a"));
+  await openList(p); await p.locator(".pl-t", { hasText: "東京タワー" }).click();
+  ok(await until(async () => p.isVisible(".nv-ov")), "カード表示からも、題名を押すとメモが開く");
+  ok(p.errs.length === 0, "エラーなし", p.errs);
+  await ctx.close();
+});
+
+section("d4 日記帳: 見直し（v62）", async (ok) => {
+  const ctx = await device({ ...notes([memo("trip", "京都旅行の計画", { links: [link(CAFE, "喫茶"), link(SALON, "美容室")] })]), diaryEntries: [entry(T)] });
+  const p = await open(ctx, "diary.html"); await day(p, T);
+  await loadTl(p, file("Timeline.json", ANDROID));
+  ok(same((await plan(p))["行った場所"][1], "📍 13:00〜14:10 名前のない場所 ✎"), "いくつもの場所のメモの題名を、場所の名前にしない", await plan(p));
+  // 名前を打ってから「出さない」を押しても、打った名前が消えない
+  const salon = '.pc-i[data-k="c:99aabbccddeeff01"]', home = `.pc-i[data-k="c:${HOME.toString(16)}"]`;
+  await p.click(salon + " summary"); await p.fill(salon + " .pc-input", "美容室"); await p.check(salon + " [data-hide]");
+  await until(async () => /日記には出しません/.test((await text(p, salon + " .pc-n"))[0]));
+  ok(/^美容室/.test((await text(p, salon + " .pc-n"))[0]), "名前を打ってから「日記に出さない」を押しても、名前が残る", await text(p, salon + " .pc-n"));
+  // Google が自宅とみなした場所も、日記に出せる
+  await p.click(home + " summary");
+  const box = await p.waitForSelector(home + " [data-hide]", { timeout: 2000 }).catch(() => null);
+  ok(!!box && await box.isChecked(), "自宅は、はじめは「日記に出さない」");
+  if (box) {
+    await box.uncheck();
+    ok(await until(async () => ((await plan(p))["行った場所"] || []).some((x) => /〜9:20 自宅/.test(x))), "チェックを外すと、自宅も出せる", await plan(p));
+    await p.check(home + " [data-hide]"); ok(await until(async () => !((await plan(p))["行った場所"] || []).some((x) => /自宅/.test(x))), "また出さないようにもできる", await plan(p));
+  }
+  // ほかのタブで暗号化されてロックになったら、開いていた一覧を閉じる
+  await p.evaluate(() => { appLocked = true; window.dispatchEvent(new StorageEvent("storage", { key: "nk:timelineAt" })); });
+  ok(await until(async () => !(await p.isVisible("#placesModal")), 2500), "ロックになったら、一覧を閉じる");
+  ok(p.errs.length === 0, "エラーなし", p.errs);
+  await ctx.close();
+  // 端末の置き場がいっぱい
+  const full = await device({ diaryEntries: [entry(T)] }), q = await open(full, "diary.html");
+  await q.evaluate(() => { let n = 1 << 20, i = 0; while (n) { try { localStorage.setItem("fill" + i++, "x".repeat(n)); } catch (e) { n >>= 1; } } });
+  const say = await loadTl(q, file("Timeline.json", ANDROID)); await q.reload(); await q.waitForFunction(() => window.NKPlaces && document.querySelector("#calendarDays .calendar-day")); await sleep(300);
+  const kept = await q.evaluate(() => !!tl);
+  ok(kept === /読み込みました/.test(say), "置き場がいっぱいで残せないときは、「読み込みました」と言わない", [say, kept]);
+  await full.close();
+});
+
+section("s2 名前の付かない共有（v62）", async (ok) => {
+  const ctx = await device(notes([]));
+  const share = async (q) => { const p = await ctx.newPage(); await p.goto(BASE + "index.html?" + new URLSearchParams(q)); const f = await (await p.waitForSelector("#frame-kininari")).contentFrame(); await f.waitForSelector(".toast"); const r = await data(f); await p.close(); return r.memos; };
+  await share({ text: "https://maps.app.goo.gl/One1" });
+  let m = await share({ text: "https://maps.app.goo.gl/Two2" });
+  ok(m.filter((x) => x.title === "名前のない場所").length === 2, "名前の無い別の場所を続けて共有しても、2つとも残る", m.map((x) => [x.title, x.links]));
+  m = await share({ text: "https://maps.app.goo.gl/Two2" });
+  ok(m.length === 2, "同じリンクなら増えない", m.length);
+  await share({ text: "ドロップされたピン\nhttps://maps.app.goo.gl/Pin1" }); m = await share({ text: "ドロップされたピン\nhttps://maps.app.goo.gl/Pin2" });
+  ok(m.filter((x) => x.title === "ドロップされたピン").length === 2, "ピンの場所も、別のものは2つとも残る", m.map((x) => x.title));
   await ctx.close();
 });
 
