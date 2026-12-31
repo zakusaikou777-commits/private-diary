@@ -4339,11 +4339,13 @@ const PLACE_CAT = "行きたい", PLACE_FOLDER = "行きたい場所";
 const PLACE_FOLDER_ID = "gp-folder";   // 2台がそれぞれ作っても、同期で1つになるように決めておく
 /** 行きたい場所を入れるフォルダ。名前を変えてあっても、作ったフォルダならそれを使う */
 const findPlaceFolder = fs => fs.find(f => f.id === PLACE_FOLDER_ID) || findFolderByName(fs, PLACE_FOLDER);
-const knPlaces = () => window.NKPlaces || null;
+const knPlaces = () => window.NKPlaces && NKPlaces.keysOf ? NKPlaces : null;   // 古い部品が残っているときは、無いものとして扱う
 const memoPlaceKeys = m => {
   const P = knPlaces();
-  return P ? (m.links || []).map(P.key).filter(Boolean) : [];
+  return P ? P.keysOf(m.links) : [];
 };
+/** 場所の名前ではない題名。題名が同じでも、同じ場所とは言えない（v62） */
+const PLACE_NONAME = /^(名前のない場所|(ドロップされた|固定された)ピン|droppedpin|\(無題\))$/;
 /** 地図を開くリンク。地図のリンクが無ければ、題名で探す */
 function memoMapUrl(m) {
   const P = knPlaces();
@@ -4354,12 +4356,13 @@ function memoMapUrl(m) {
 function placeFinder(memos) {
   const P = knPlaces(), byKey = new Map(), byTitle = new Map(), byId = new Map();
   memos.forEach(m => {
+    byId.set(m.id, m);
+    if (m.category !== PLACE_CAT) return;                // ほかの分類のメモは一覧に出ない。「もうある」に数えると、どこにも出てこない（v62）
     const keys = memoPlaceKeys(m);
     keys.forEach(k => { if (!byKey.has(k)) byKey.set(k, m); });
-    byId.set(m.id, m);
     // 場所の番号が分かっているものは、題名が同じでも別の店かもしれない（同じ名前の別の場所）
     const t = P.norm(m.title);
-    if (m.category === PLACE_CAT && t && !byTitle.has(t)) byTitle.set(t, { m, sure: keys.some(k => k[0] !== "s") });
+    if (t && !PLACE_NONAME.test(t) && !byTitle.has(t)) byTitle.set(t, { m, sure: keys.some(k => k[0] !== "s") });
   });
   return it => {
     if (it.k && byKey.has(it.k)) return byKey.get(it.k);
@@ -4382,9 +4385,11 @@ function planPlaces(memos, tombs, lists) {
     const tag = l.want ? "" : l.name.replace(/^#/, "").trim().slice(0, 24);
     l.items.forEach(it => {
       const id = placeMemoId(it), hit = find(it);
-      if (hit) {
+      const bare = hit && it.k && it.k[0] !== "s" && !(hit.links || []).some(u => /^[cg]/.test(knPlaces().key(u)));   // 題名で見つけた、場所の番号の無いメモ
+      // 同じ名前の店が2つあるとき、2つ目は別の場所として足す（v62）
+      if (hit && !(bare && link.has(hit.id) && knPlaces().key(link.get(hit.id)) !== it.k)) {
         same.add(hit.id);
-        if (it.k && it.k[0] !== "s" && !memoPlaceKeys(hit).some(k => k[0] !== "s")) link.set(hit.id, it.u);
+        if (bare) link.set(hit.id, it.u);
         return;
       }
       const to = dead.has(id) ? gone : fresh, had = to.get(id);
@@ -4419,6 +4424,27 @@ function placeFromText(s) {
   }
   return { t, u, n: lines.join("\n"), k: P.key(u), tags: [] };
 }
+/** 行った日。打っている途中（年を1文字ずつ、など）で保存したり欄を書き直したりすると、続きが打てない。
+    打ち終わってしばらくしたら・欄を離れたとき・閉じたときに保存する（v62） */
+function PlaceDay({ at, onSave }) {
+  const saved = at ? toDateInput(new Date(at)) : "";
+  const el = useRef(null), typed = useRef(null), timer = useRef(0), now = useRef(null);
+  now.current = { saved, onSave };
+  useEffect(() => { if (el.current && typed.current === null && el.current.value !== saved) el.current.value = saved; }, [saved]);
+  const commit = () => {
+    const v = typed.current;
+    clearTimeout(timer.current);
+    if (v === null || !/^[12]\d{3}-\d{2}-\d{2}$/.test(v) || v > toDateInput(new Date())) return;   // 打ちかけ・先の日は保存しない
+    typed.current = null;
+    if (v !== now.current.saved) now.current.onSave(v);
+  };
+  useEffect(() => () => commit(), []);
+  return React.createElement("input", {
+    type: "date", ref: el, defaultValue: saved, max: toDateInput(new Date()),
+    onChange: e => { typed.current = e.target.value; clearTimeout(timer.current); timer.current = setTimeout(commit, 2500); },
+    onBlur: () => { commit(); if (typed.current !== null) { typed.current = null; el.current.value = now.current.saved; } }
+  });
+}
 const PLACES_STEP = 60;
 function PlacesPanel({ memos, onImport, onAdd, onWent, onOpen, onClose, tombs }) {
   const h = React.createElement, P = knPlaces();
@@ -4431,6 +4457,7 @@ function PlacesPanel({ memos, onImport, onAdd, onWent, onOpen, onClose, tombs })
   const [revive, setRevive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
+  const [skips, setSkips] = useState(() => P ? P.skips() : {});
   const [tl, setTl] = useState(null);                   // 場所の鍵 → タイムラインで最後に行った時刻
   useEffect(() => {
     if (!P) return;
@@ -4450,7 +4477,14 @@ function PlacesPanel({ memos, onImport, onAdd, onWent, onOpen, onClose, tombs })
   const tags = useMemo(() => [...new Set(all.flatMap(m => m.tags || []))].sort(), [all]);
   const seenAt = m => {
     if (!tl) return "";
-    return memoPlaceKeys(m).map(k => tl.get(k) || "").sort().pop() || "";
+    const at = memoPlaceKeys(m).map(k => tl.get(k) || "").sort().pop() || "";
+    return at && skips[m.id] >= at ? "" : at;            // 「まだ」に戻した場所は、新しい記録が入るまですすめない
+  };
+  /** チェックの付け外し */
+  const check = m => {
+    if (P) P.setSkip(m.id, m.done && tl ? memoPlaceKeys(m).map(k => tl.get(k) || "").sort().pop() : "");
+    setSkips(P ? P.skips() : {});
+    onWent([[m.id, m.done ? 0 : Date.now()]]);
   };
   const words = P ? q.split(/\s+/).map(P.norm).filter(Boolean) : [];
   const list = (tab === "todo" ? todo.slice().sort((a, b) => (a.date || "9") < (b.date || "9") ? -1 : (a.date || "9") > (b.date || "9") ? 1 : b.createdAt - a.createdAt)
@@ -4487,19 +4521,12 @@ function PlacesPanel({ memos, onImport, onAdd, onWent, onOpen, onClose, tombs })
     const seen = !m.done && seenAt(m), note = htmlToText(m.body || "").replace(/\s+/g, " ").trim();
     return h("li", { key: m.id, className: "pl-item" + (m.done ? " done" : "") },
       h("label", { className: "pl-check", title: m.done ? "まだに戻す" : "行った" },
-        h("input", { type: "checkbox", checked: m.done, "aria-label": "「" + (m.title || "(無題)") + "」に行った", onChange: () => onWent([[m.id, m.done ? 0 : Date.now()]]) })),
+        h("input", { type: "checkbox", checked: m.done, "aria-label": "「" + (m.title || "(無題)") + "」に行った", onChange: () => check(m) })),
       h("div", { className: "pl-main" },
         h("button", { type: "button", className: "pl-t", title: "メモを開く", onClick: () => onOpen(m.id) }, m.title || "(無題)"),
         note && h("div", { className: "pl-n" }, note),
         h("div", { className: "pl-m" },
-          m.done && h("label", { className: "pl-day" }, "行った日 ", h("input", {
-            type: "date", value: m.doneAt ? toDateInput(new Date(m.doneAt)) : "", max: toDateInput(new Date()),
-            onChange: e => {
-              const v = e.target.value;
-              if (!/^[12]\d{3}-\d{2}-\d{2}$/.test(v) || v > toDateInput(new Date())) return;
-              onWent([[m.id, v === toDateInput(new Date()) ? Date.now() : wallMs(v + " 12:00")]]);
-            }
-          })),
+          m.done && h("label", { className: "pl-day" }, "行った日 ", h(PlaceDay, { at: m.doneAt, onSave: v => onWent([[m.id, v === toDateInput(new Date()) ? Date.now() : wallMs(v + " 12:00")]]) })),
           !m.done && m.date && h("span", { className: "pl-tag" }, "予定 " + fmtDate(m.date, m.time)),
           (m.tags || []).map(t => h("span", { key: t, className: "pl-tag" }, "#" + t)),
           seen && h("button", { type: "button", className: "pl-seen", onClick: () => onWent([[m.id, wallMs(seen)]]) }, dayText(seen) + " の記録あり → 行った"))),

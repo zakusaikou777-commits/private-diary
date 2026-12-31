@@ -2258,9 +2258,9 @@ function planLoad() {
   const arr = v => Array.isArray(v) ? v : [];
   const isDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
   const thing = (o, app, done) => ({
-    app, cat: app === 'kininari' && typeof o.category === 'string' ? o.category : '', title: String(o.title == null ? '' : o.title).replace(/\s+/g, ' ').trim().slice(0, 120) || '(無題)',
+    app, id: o.id, cat: app === 'kininari' && typeof o.category === 'string' ? o.category : '', title: String(o.title == null ? '' : o.title).replace(/\s+/g, ' ').trim().slice(0, 120) || '(無題)',
     date: isDate(o.date) ? o.date : '', time: typeof o.time === 'string' ? o.time : '',
-    pk: app === 'kininari' && window.NKPlaces ? arr(o.links).filter(u => typeof u === 'string').map(NKPlaces.key).filter(Boolean) : [],   // 場所のリンク（v61）
+    pk: app === 'kininari' && window.NKPlaces && NKPlaces.keysOf ? NKPlaces.keysOf(arr(o.links).filter(u => typeof u === 'string')) : [],   // 場所のリンク（v61）
     ev: typeof o.gcalEventId === 'string' ? o.gcalEventId : '', was: arr(o.was).filter(isDate), done, doneAt: done && Number(o.doneAt) > 0 ? Number(o.doneAt) : 0
   });
   const obj = o => o && typeof o === 'object';
@@ -2800,11 +2800,16 @@ async function tlLoad() {
 /** 気になり帳のメモのうち、場所の番号が分かるもの: 鍵 → 題名 */
 function tlSaved() {
   const c = planLoad();
-  if (!c.spots) { c.spots = new Map(); c.things.forEach(x => x.pk.forEach(k => { if (!c.spots.has(k)) c.spots.set(k, x.title); })); }
+  if (!c.spots) {
+    c.spots = new Map();
+    [true, false].forEach(want => c.things.forEach(x => { if ((x.cat === '行きたい') === want) x.pk.forEach(k => { if (!c.spots.has(k)) c.spots.set(k, x.title); }); }));   // 「行きたい」の題名を先に
+  }
   return c.spots;
 }
 const tlName = k => tl ? NKPlaces.nameOf(tl, k, tlSaved()) : '';
-const tlHidden = k => !!(tl && ((tl.names[k] || {}).h || (tl.places[k] || {}).ty === 'home'));
+const tlHome = (d, k) => (d.places[k] || {}).ty === 'home';
+// 自宅は、はじめは出さない。Google が別の場所を自宅とみなすこともあるので、出すように変えられる（h:0。v62）
+const tlHidden = k => { if (!tl) return false; const h = (tl.names[k] || {}).h; return h === undefined ? tlHome(tl, k) : !!h; };
 /** その日に行った場所（出さないものを除く） */
 const tlOn = ds => (tlDays.get(ds) || []).filter(v => !tlHidden(v.p));
 /** いた時間。10:05〜11:20／前の日から …〜8:30／次の日まで 22:10〜。一日中いた日・時刻の無い記録は '' */
@@ -2820,7 +2825,8 @@ async function tlRename(k, name, hide) {
   try {
     const d = await NKPlaces.load() || tl;               // ほかのタブで足した分を消さないよう、いまの中身に当てる
     if (!d) return false;
-    if (n || hide) d.names[k] = { ...(n ? { n } : {}), ...(hide ? { h: 1 } : {}) }; else delete d.names[k];
+    const own = { ...(n ? { n } : {}), ...(!!hide !== tlHome(d, k) ? { h: hide ? 1 : 0 } : {}) };
+    if (Object.keys(own).length) d.names[k] = own; else delete d.names[k];
     await NKPlaces.save(d);
     tlSet(d);
     return true;
@@ -2877,11 +2883,11 @@ function renderPlaces() {
   // 中身は開いたときに作る（何千か所あっても重くならないように）
   const fill = el => {
     if (el.querySelector('.pc-d')) return;
-    const o = by.get(el.dataset.k), url = NKPlaces.mapUrl(tl.places[o.k]), home = (tl.places[o.k] || {}).ty === 'home';
+    const o = by.get(el.dataset.k), url = NKPlaces.mapUrl(tl.places[o.k]);
     const days = [...new Set(o.v.map(v => v.a.slice(0, 10)))].reverse();
     el.insertAdjacentHTML('beforeend', `<div class="pc-d"><div class="pc-days">${days.slice(0, 12).map(d => `<button type="button" data-d="${d}">${day(d)}</button>`).join('')}${days.length > 12 ? `<span class="pc-c">ほか${days.length - 12}日</span>` : ''}</div>`
       + `<div class="pc-edit"><input type="text" class="pc-input" maxlength="80" placeholder="場所の名前" aria-label="場所の名前" value="${escapeHtml(tlName(o.k))}"><button type="button" class="btn btn-secondary btn-sm" data-save="1">名前を保存</button></div>`
-      + `<div class="pc-edit">${url ? `<a class="pc-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Googleマップで見る</a>` : ''}${home ? '' : `<label class="pc-hide"><input type="checkbox" data-hide="1"${tlHidden(o.k) ? ' checked' : ''}> 日記に出さない</label>`}</div></div>`);
+      + `<div class="pc-edit">${url ? `<a class="pc-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Googleマップで見る</a>` : ''}<label class="pc-hide"><input type="checkbox" data-hide="1"${tlHidden(o.k) ? ' checked' : ''}> 日記に出さない</label></div></div>`);
   };
   list.querySelectorAll('.pc-i').forEach(el => {
     if (el.open) fill(el);
@@ -2903,8 +2909,8 @@ async function tlImport(files) {
     await NKPlaces.save(d);
     tlSet(d);
     document.getElementById('placesHow').open = false;
-    const been = new Set(d.visits.map(v => v.p));
-    const wish = planLoad().things.filter(x => !x.done && x.cat === '行きたい' && x.pk.some(k => been.has(k))).length;
+    const last = new Map(d.visits.map(v => [v.p, v.a])), skips = NKPlaces.skips();      // 場所 → 最後に行った時刻
+    const wish = planLoad().things.filter(x => !x.done && x.cat === '行きたい' && x.pk.some(k => last.has(k) && !(skips[x.id] >= last.get(k)))).length;
     placesSay(`${got.count}回分の記録を読み込みました。${wish ? `行きたい場所のうち ${wish}か所に、行った記録があります。気になり帳の右上の 📍 で「行った」にできます。` : ''}`);
   } catch (e) {
     console.warn('[diary] 行った場所', e);
@@ -2918,7 +2924,9 @@ document.getElementById('placesQ').addEventListener('input', () => { places.limi
 ['placesSort', 'placesNoName'].forEach(id => document.getElementById(id).addEventListener('change', () => { places.limit = PLACES_STEP; renderPlaces(); }));
 document.getElementById('placesModal').addEventListener('change', e => {
   const el = e.target.closest('.pc-i');
-  if (el && e.target.dataset.hide) tlRename(el.dataset.k, (tl.names[el.dataset.k] || {}).n, e.target.checked);
+  if (!el || !e.target.dataset.hide) return;
+  const k = el.dataset.k, typed = el.querySelector('.pc-input').value;
+  tlRename(k, typed.trim() !== tlName(k) ? typed : (tl.names[k] || {}).n, e.target.checked);   // 打ちかけの名前も一緒に残す
 });
 document.getElementById('placesModal').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && e.target.matches('.pc-i .pc-input')) { e.preventDefault(); e.target.parentNode.querySelector('[data-save]').click(); }
@@ -2931,7 +2939,7 @@ document.getElementById('placesModal').addEventListener('click', async e => {
   else if (b.dataset.d) { closeModal('placesModal'); goDay(b.dataset.d); }
   else if (b.dataset.save) {
     const name = el.querySelector('.pc-input').value;
-    if (await tlRename(el.dataset.k, name, !!(tl.names[el.dataset.k] || {}).h)) showToast(name.trim() ? '名前を保存しました' : '付けた名前を消しました');
+    if (await tlRename(el.dataset.k, name, tlHidden(el.dataset.k))) showToast(name.trim() ? '名前を保存しました' : '付けた名前を消しました');
   } else if (b.dataset.clear) {
     if (!confirm('取り込んだ「行った場所」の記録と、付けた名前を、この端末から全部消しますか？\n\nスマホの Googleマップの記録は消えません。')) return;
     try { await NKPlaces.clear(); tlSet(null); document.getElementById('placesHow').open = true; placesSay('消しました。'); }
