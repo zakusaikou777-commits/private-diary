@@ -280,7 +280,7 @@
   var DRIVE_FILES = "https://www.googleapis.com/drive/v3/files";
   var UPLOAD_FILES = "https://www.googleapis.com/upload/drive/v3/files";
 
-  function httpError(status, body, tok) {
+  function httpError(status, body, tok, keep403) {
     var reason = "";
     try {
       var er = (JSON.parse(body) || {}).error || {};
@@ -290,7 +290,9 @@
     e.status = status;
     e.reason = reason;
     // 期限切れ・権限不足のトークンは捨てて、次は取り直す（混雑による 403 は捨てない）
-    if (status === 401 || (status === 403 && !/rateLimit/i.test(reason))) tokenClear(tok);
+    // keep403 … Drive 以外（日記帳が自動で読むカレンダー）の権限不足では捨てない。捨てると、カレンダーを使える設定に
+    // していない人の Drive の同期まで、読むたびにログインが切れてしまう（v60）
+    if (status === 401 || (status === 403 && !keep403 && !/rateLimit/i.test(reason))) tokenClear(tok);
     return e;
   }
   function retryable(e) {
@@ -299,7 +301,7 @@
   }
 
   /** Google の API を呼ぶ。返事の本文まで読み終えてから返す。
-   *  opt: {method, headers, body, as: "json"(既定)|"text"|"blob"|"none", timeout}
+   *  opt: {method, headers, body, as: "json"(既定)|"text"|"blob"|"none", timeout, keep403}
    *  ★タイムアウトは本文を読み終えるまで効かせる。以前はヘッダが届いた時点で外していたため、
    *   回線が途中で止まると本文を永久に待ち、同期の排他を握ったまま全アプリの同期が止まった。
    *  失敗は Error（.status 付き）。混雑（429/5xx）は、読むだけの通信と PATCH に限り
@@ -325,7 +327,7 @@
       });
       var work = fetch(url, init).then(function (r) {
         if (!r.ok) {
-          return r.text().then(null, function () { return ""; }).then(function (t) { throw httpError(r.status, t, tok); });
+          return r.text().then(null, function () { return ""; }).then(function (t) { throw httpError(r.status, t, tok, opt.keep403); });
         }
         if (as === "text") return r.text();
         if (as === "blob") return r.blob();

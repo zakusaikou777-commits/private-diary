@@ -19,6 +19,13 @@
      drive.failNext(n, status) … 次の n 回を status で失敗させる
      drive.hang(pred)          … pred(req) が真のリクエストに返事をしない（タイムアウト検証）
      drive.log                 … 受けたリクエストの記録 [{method, path, query}]
+
+   Googleカレンダー（GET /calendar/v3/calendars/primary/events）の読み取りだけの偽物も入っている（v60。日記帳が読む）。
+   Drive の記録・失敗のつまみとは別にしてある（Drive の通信を数える検証に混ざらないように）:
+     drive.cal.items           … Google の形のままの予定
+     drive.cal.log             … 受けたリクエストの条件 [{timeMin, ...}]
+     drive.cal.status          … 200 以外にすると、その番号で失敗する（reason: drive.cal.reason）
+     drive.cal.page            … 1回に返す数の上限 / drive.cal.name … カレンダーの名前 / drive.cal.delay … 返事までの時間
    ============================================================ */
 
 let clock = Date.parse("2026-10-01T00:00:00.000Z");
@@ -198,8 +205,28 @@ export function createFakeDrive() {
     return err(route, 405, method);
   }
 
+  const cal = { items: [], log: [], status: 200, reason: "", page: 250, name: "me@example.com", delay: 0 };
+  async function handleCalendar(route) {
+    const req = route.request(), u = new URL(req.url()), g = (k) => u.searchParams.get(k);
+    if (req.method() !== "GET" || u.pathname !== "/calendar/v3/calendars/primary/events") return err(route, 404, "calendar: unknown");
+    cal.log.push(Object.fromEntries(u.searchParams));
+    if (cal.delay) await new Promise((r) => setTimeout(r, cal.delay));
+    const fail = (st, reason) => json(route, st, { error: { code: st, message: reason, errors: [{ reason }] } });
+    const scopes = scopesOf(req);
+    if (!scopes || expired) return fail(401, "authError");
+    if (cal.status !== 200) return fail(cal.status, cal.reason || "forbidden");
+    if (!scopes.some((s) => /\/auth\/calendar(\.events)?$/.test(s))) return fail(403, "insufficientPermissions");
+    if (g("orderBy") === "startTime" && g("singleEvents") !== "true") return fail(400, "invalid");
+    const t = (x) => Date.parse(x.dateTime || x.date + "T00:00:00+09:00");
+    // 本物と同じく、終わりが timeMin より後・始まりが timeMax より前のものを、始まりの順に
+    const list = cal.items.filter((x) => x.status !== "cancelled" && t(x.end) > Date.parse(g("timeMin")) && t(x.start) < Date.parse(g("timeMax"))).sort((a, b) => t(a.start) - t(b.start));
+    const from = Number(g("pageToken") || 0), size = Math.min(cal.page, Number(g("maxResults") || 250)), max = Number(g("maxAttendees") || 0);
+    const items = list.slice(from, from + size).map((x) => (max && x.attendees && x.attendees.length > max ? { ...x, attendees: x.attendees.filter((p) => p.self) } : x));
+    return json(route, 200, { summary: cal.name, items, ...(from + size < list.length ? { nextPageToken: String(from + size) } : {}) });
+  }
+
   return {
-    files, log, handle,
+    files, log, handle, cal, handleCalendar,
     /** 名前で探す（テストの確認用） */
     byName(name) { return [...files.values()].filter((f) => f.name === name && !f.trashed); },
     text(id) { const f = files.get(id); return f ? f.content.toString("utf8") : null; },

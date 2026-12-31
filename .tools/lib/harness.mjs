@@ -75,6 +75,7 @@ export async function newDevice(browser, { drive = null, serviceWorkers = "block
     const u = new URL(route.request().url());
     if (drive && (u.pathname.startsWith("/drive/") || u.pathname.startsWith("/upload/drive/"))) return drive.handle(route);
     if (onExternal) { const r = await onExternal(route); if (r !== false) return; }
+    if (drive && drive.handleCalendar && u.pathname.startsWith("/calendar/")) return drive.handleCalendar(route);   // 日記帳が読むカレンダー（v60）
     return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: { code: 404 } }) });
   });
   // そのほかの外部（YouTube の iframe API、oEmbed、フォントなど）は空で返す
