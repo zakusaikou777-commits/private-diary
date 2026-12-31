@@ -238,6 +238,16 @@ body.nk-dark .knnew{opacity:.12}
 <li>「⚠ 読めません」と出るときは、上の「連携を使う前の準備」の②で <b>Google Calendar API</b> が有効になっているかを確かめてください。</li>
 </ul>
 
+<h4>Googleマップの「行きたい場所」と「行った場所」</h4>
+<ul>
+<li><b>行きたい場所</b>は、気になり帳の右上の 📍 で開きます。行ったらチェックすると「行った」に移ります。</li>
+<li>Googleマップに保存した場所は、<a href="https://takeout.google.com/" target="_blank" rel="noopener noreferrer">Google データ エクスポート</a>で「<b>保存済み</b>」だけを選んで書き出し、届いた ZIP を 📍 の「Googleマップに保存した場所を取り込む」で選びます。</li>
+<li>1か所ずつ入れるときは、Googleマップで場所を開き、「共有」からこのアプリを選びます（Android）。iPhone やパソコンでは、共有のリンクをコピーして 📍 の欄に貼ります。</li>
+<li><b>行った場所</b>は、日記帳のカレンダーの下の「📍 行った場所の記録」で、スマホから書き出したタイムラインのファイルを読み込みます。書き出し方は、その画面に出ています。</li>
+<li>どちらも<b>自動では届きません</b>。新しい分は、また書き出して読み込むと足されます。</li>
+<li>行った場所の記録は、読み込んだ端末の中にだけ置きます。ほかの端末でも見るときは、その端末でも同じファイルを読み込んでください。</li>
+</ul>
+
 <h4>Googleカレンダー連携（気になり帳）</h4>
 <ul>
 <li>メモに<b>日付</b>（任意で時刻）を入れると、カードに「<b>カレンダーに登録</b>」が出ます。押すとGoogleカレンダーに予定を作成します。</li>
@@ -275,6 +285,8 @@ body.nk-dark .knnew{opacity:.12}
   var bgmHash = ((location.hash||'').match(/bgmadd=([^&]+)/) || [null,null])[1];
   var taskHash = null;
   var wasShare = false;
+  /* Googleマップの「共有」から来たもの（v61）。気になり帳の「行きたい場所」に入れる */
+  function isGmap(u){ return /^https?:\/\/(maps\.app\.goo\.gl\/|goo\.gl\/maps\/|maps\.google\.[a-z.]{2,6}\/|(www\.)?google\.[a-z.]{2,6}\/maps([\/?]|$))/i.test(u || ''); }
   function isYt(u){ return /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(u || ''); }
   // Android「共有」メニュー（PWA Share Target）からの受け取り:
   // index.html?title=..&text=..&url=.. を #knadd 形式に変換して気になり帳へ渡す
@@ -292,6 +304,11 @@ body.nk-dark .knnew{opacity:.12}
       if(su && isYt(su)){
         // YouTubeの共有は「音」タブ（BGM）へ回す
         bgmHash = encodeURIComponent(su);
+        wasShare = true;
+      } else if(su && isGmap(su)){
+        // 1行目が場所の名前、残りは住所など。名前は title と text の両方に入ってくることがある
+        var ln = (st + '\n' + sx).split(/\r?\n/).map(function(v){ return v.trim(); }).filter(function(v, i, a){ return v && a.indexOf(v) === i; });
+        clipHash = encodeURIComponent(JSON.stringify({ t: ln.shift() || '名前のない場所', u: su, n: ln.join('\n').slice(0, 2000), img: '', c: '行きたい', f: '行きたい場所' }));
         wasShare = true;
       } else if(st || sx || su){
         var pl = { t: st || su || '共有されたページ', u: su, n: sx.slice(0, 2000), img: '', c: 'メモ', f: '' };
