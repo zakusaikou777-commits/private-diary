@@ -381,8 +381,9 @@ header{margin-bottom:16px}
     <button class="tiny" id="clipClose" type="button">とじる</button>
   </div>
   <p class="note" style="margin-top:0">文ごとに、録音した声や音声ファイルを付けられます。付けた文はその音声で流れ、付けていない文は端末の声で読みます。</p>
-  <p class="note">付けた音声には、声の高さ・速さの設定と「ゆっくり」は効きません。音声はこの端末の中だけに保存し、Googleドライブの同期では送りません（「まとめて書き出す」のバックアップには入ります）。</p>
-  <label class="opt"><input type="checkbox" id="clipUse"><span class="t"><span class="n">付けた音声を使う</span><span class="d">外すと、音声は残したまま、すべて端末の声で読みます。</span></span></label>
+  <p class="note">付けた音声には、声の高さ・速さの設定と「ゆっくり」は効きません。Googleドライブの同期をつないでいれば、ほかの端末にも届きます（音声はご自分のドライブの、マイドライブには出ない場所に置きます）。</p>
+  <div id="clipSyncRow" style="display:none"><p class="note" id="clipSync" role="status" style="margin-bottom:6px"></p><button class="tiny" id="clipSyncNow" type="button">☁ いますぐ同期</button></div>
+  <label class="opt"><input type="checkbox" id="clipUse"><span class="t"><span class="n">付けた音声を使う</span><span class="d">外すと、音声は残したまま、この端末ではすべて端末の声で読みます。</span></span></label>
   <p class="note" id="clipSum" role="status"></p>
   <div id="clipBody"></div>
   <div class="erow">
@@ -3139,6 +3140,7 @@ function clipPaint(){
   $("clipSum").textContent=rows.length+"文のうち"+on+"文に、音声が付いています"+(size?"（あわせて"+fmtMB(size)+"）":"")+"。"
     +(clipRecOK()?"":"この端末では録音できないため、音声ファイルを選んでください。");
   $("clipUse").checked=C.clips!==false;
+  clipSyncNote();
   $("clipCopy").textContent="文の一覧をコピー（"+rows.length+"文）";
   $("clipClear").style.display=size?"":"none";
   $("clipClear").disabled=!!clipRec||!!clipBusy;
@@ -3184,8 +3186,8 @@ function clipListen(r){
 function clipSave(r,blob,src,name){
   clipBusy=r.k; clipPaint();
   return NKC.make(blob,{rec:src==="rec"}).then(function(c){
-    c.k=r.k; c.t=r.t; c.src=src; c.name=name||""; c.at=Date.now();
-    return NKC.put([c]).then(function(){ clipMap[r.k]=c; return true; });
+    c.k=r.k; c.t=r.t; c.src=src; c.name=name||"";
+    return NKC.put([c]).then(function(){ clipMap[r.k]=c; clipTouch(); return true; });
   }).catch(function(e){ toast(e&&e.nk?e.message+"。":"音声を付けられませんでした。もう一度お試しください。",7000); return false; }).then(function(ok){
     clipBusy=""; clipChanged();
     if(ok){ toast("音声を付けました。",3000); if(clipsOpen()&&!clipRec&&!pageHidden())clipListen(r); }   // そのまま流して、確かめてもらう
@@ -3248,10 +3250,42 @@ function clipTick(){
   e.textContent=s;
   if(s>=NKC.MAX_SEC)clipRecStop(true);
 }
+function clipAway(){ return sync&&sync.status().phase!=="off"?"同期しているほかの端末からも消えます。":""; }
 function clipDel(keys,msg){
   stopSpeech(); clipListenK="";
-  NKC.del(keys).then(function(){ keys.forEach(function(k){ delete clipMap[k]; }); clipChanged(); toast(msg,3500); },
+  NKC.del(keys).then(function(){ keys.forEach(function(k){ delete clipMap[k]; }); clipTouch(); clipChanged(); toast(msg,3500); },
     function(){ toast("外せませんでした。もう一度お試しください。",5000); clipPaint(); });
+}
+/* ── ほかの端末とそろえる（v64）── 送り受けは voice-clips.js の NKClips.sync。記録と誘導文の同期が済んだあとに、sync.js から呼ばれる */
+var clipDirty=false;      // 付けた・外したが、まだ同期していない
+var clipStep="";          // 送り受けの進みぐあい
+function clipTouch(){ clipDirty=true; if(sync)sync.touch(true); clipSyncNote(); }
+function clipsSync(tok){
+  if(!NKC||!NKC.sync)return null;
+  var D=NKSync.drive, t=D.tokenRead(D.SCOPES.appdata), m0=store.get(NKC.MARK);
+  if(!t&&D.tokenRead()){                                    // ログインのときに、アプリ専用の置き場を使う許可が外されていた
+    if(!Object.keys(clipMap).length)return null;            // 音声を使っていない人の同期は、止めない
+    throw Object.assign(new Error("音声を同期する許可がありません。次にGoogleにログインするときに、すべての項目を許可してください"),{nk:true});
+  }
+  var end=function(){ clipStep=""; if(store.get(NKC.MARK)!==m0)clipsLoad(); };   // 途中で切れても、そこまでに届いた分は使う
+  clipDirty=false;
+  return NKC.sync(t||tok,function(i,n){ clipStep="音声 "+i+" / "+n; clipSyncNote(); }).then(function(r){
+    end();
+    if(!R&&(r.got||r.gone))toast("ほかの端末での変更を取り込みました（音声"+(r.got?" "+r.got+"件を付けました":"")+(r.gone?" "+r.gone+"件を外しました":"")+"）。",5000);
+  },function(e){ clipDirty=true; end(); throw e; });
+}
+function clipSyncNote(){
+  $("clipSyncRow").style.display=sync?"":"none";
+  if(!sync)return;
+  var st=sync.status(), p=st.phase;
+  $("clipSync").textContent="☁ "+(p==="syncing"?"同期しています…"+(clipStep?"（"+clipStep+"）":"")
+    :sync.waiting&&sync.waiting()?"Googleのログインが切れています（1時間で切れます）。「いますぐ同期」を押すと、つなぎ直して同期します。"
+    :p==="error"?"⚠️ "+(st.msg||"同期に失敗しました")
+    :p==="off"?"まだGoogleドライブとつないでいないので、音声はこの端末だけにあります。「いますぐ同期」でつなぐと、ほかの端末にも届きます。"
+    :p==="ok"&&!clipDirty?"同期しました（"+new Date(st.at).toLocaleTimeString()+"）。ほかの端末では、くつろぎを開いて同期すると入ります。"
+    :!sync.autoOn()?"自動同期がOFFです。「いますぐ同期」を押すと、ほかの端末にも届きます。"
+    :clipDirty?"変えたところを、このあと同期します…":"付けた音声は、ほかの端末にも届きます。");
+  $("clipSyncNow").disabled=p==="syncing"||!!clipRec;
 }
 function clipsInit(){
   if(!NKC)return;
@@ -3264,6 +3298,7 @@ function clipsInit(){
     $("clips").style.display="none";
     ($(edIsOpen()?"edClips":"clipOpen")).focus({preventScroll:true});
   });
+  $("clipSyncNow").addEventListener("click",function(){ if(sync)sync.syncNow().catch(function(){}); });   // 押した処理の中で呼ぶ（ログイン画面を出せるように）
   $("clipUse").addEventListener("change",function(e){ C.clips=e.target.checked; saveCfg(); renderPlan(); });
   $("clipBody").addEventListener("click",function(e){
     var b=e.target.closest("button[data-act]"), r=b&&clipRows[+b.getAttribute("data-i")], a=b&&b.getAttribute("data-act");
@@ -3273,7 +3308,7 @@ function clipsInit(){
     else if(a==="stop")clipRecStop(true);
     else if(a==="drop")clipRecStop(false);
     else if(a==="file"){ stopSpeech(); clipListenK=""; clipPaint(); clipPick=r; $("clipFile").click(); }
-    else if(a==="del"&&window.confirm("「"+r.t+"」の音声を"+(r.rest?"消し":"外し")+"ますか？（元に戻せません）"))clipDel([r.k],r.rest?"消しました。":"外しました。端末の声で読みます。");
+    else if(a==="del"&&window.confirm("「"+r.t+"」の音声を"+(r.rest?"消し":"外し")+"ますか？（"+clipAway()+"元に戻せません）"))clipDel([r.k],r.rest?"消しました。":"外しました。端末の声で読みます。");
   });
   $("clipFile").addEventListener("change",function(e){
     var f=e.target.files&&e.target.files[0], r=clipPick;
@@ -3283,7 +3318,7 @@ function clipsInit(){
   });
   $("clipClear").addEventListener("click",function(){
     var ks=Object.keys(clipMap);
-    if(ks.length&&window.confirm("付けた音声（"+ks.length+"件）を、すべて消しますか？（元に戻せません）"))clipDel(ks,"音声をすべて外しました。");
+    if(ks.length&&window.confirm("付けた音声（"+ks.length+"件）を、すべて消しますか？（"+clipAway()+"元に戻せません）"))clipDel(ks,"音声をすべて外しました。");
   });
   $("clipCopy").addEventListener("click",function(){
     var t=clipMainRows(clipList()).map(function(r){ return r.t; }).join("\n"), p;
@@ -3374,20 +3409,20 @@ function paintSync(st,auto){
   else if(st.phase==="error")m.textContent="⚠️ "+(st.msg||"同期に失敗しました");
   else if(st.phase==="syncing")m.textContent="同期しています…";
   else if(st.phase==="ok")m.textContent="同期しました（"+new Date(st.at).toLocaleTimeString()+"）。";
-  else m.textContent="練習の記録をPCとスマホで揃えます。設定は端末ごとのままです。";
+  else m.textContent="練習の記録・誘導文・付けた音声をPCとスマホで揃えます。設定は端末ごとのままです。";
 }
 /* 同期の部品（sync.js は他の画面と共用）が例外を出しても、この先の起動処理
    （とくに最後の「消去動作の復帰」）は必ず通す */
 try{
 if(window.NKSync){
-  sync=NKSync.create({app:"autogenic",getLocal:syncGetLocal,setLocal:syncSetLocal,merge:syncMerge,
+  sync=NKSync.create({app:"autogenic",getLocal:syncGetLocal,setLocal:syncSetLocal,merge:syncMerge,extra:clipsSync,
     // 練習中・始めるボタン・終えたあとの記録では、つなぎ直しのログイン画面を出さない（v55。目を閉じて触っている
     // ところに出て、練習が止まっていた）。それ以外の所を押したときに出す
     canAsk:function(e){
       var t=e.target;
       return !R&&!(t&&t.closest&&t.closest("#startBtn,#quickBtn,#tryBtn,#voiceTest,#resume,#gate,#recCard,#clips,#clipOpen,#edClips"));
     }});
-  sync.onChange(paintSync);
+  sync.onChange(paintSync); sync.onChange(clipSyncNote);
   var br=NKSync.bridge({app:"autogenic",label:"🌿 くつろぎ",hideSel:["#syncWrap"],
     syncNow:function(){return sync.syncNow();},getStatus:function(){return sync.status();}});
   if(br) sync.onChange(function(){br.report();});

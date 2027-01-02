@@ -161,7 +161,8 @@ const S = {
     await P.act("始めます。", "del"); await waitFor(async () => (await P.db()).length === 1);
     ok(/端末の声で読みます/.test(await P.st("始めます。")), "外すと、端末の声に戻る");
     await P.page.click("#clipClear"); await waitFor(async () => (await P.db()).length === 0); await waitFor(async () => /すべて外しました/.test(await P.toast()));   // 消し終えたあと
-    ok(await P.page.evaluate(() => localStorage.getItem("nk:voiceClipsAt")) === null && !(await P.page.isVisible("#clipClear")), "すべて外すと、印も消える");
+    await P.page.reload(); await sleep(300); await P.show();
+    ok((await P.db()).length === 0 && /^6文のうち0文/.test(await P.page.textContent("#clipSum")) && !(await P.page.isVisible("#clipClear")), "すべて外すと、開き直しても付いていない", await P.page.textContent("#clipSum"));   // 「いつ外したか」は残る（v64。同期で伝えるため）
     await fin(P, "b");
   },
   /* 録音 */

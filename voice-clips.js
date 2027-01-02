@@ -4,8 +4,9 @@
    ・録音も、選んだ音声ファイルも、ここで同じ形（モノラル・16ビットの生の音）に直してから置く。
      録音の形式は端末ごとに違い（Android は webm、iPhone は mp4）、そのまま置くと、バックアップで
      ほかの端末へ移したときに鳴らせないことがあるため。前後の無音を落とし、大きさもそろえる
-   ・置き場は IndexedDB の nk-voice-clips。この端末の中だけで、Drive の同期では送らない。
-     「まとめて書き出す」には入る（index.html の knBuildBackup が dump を呼ぶ）
+   ・置き場は IndexedDB の nk-voice-clips。「まとめて書き出す」にも入る（index.html の knBuildBackup が dump を呼ぶ）
+   ・同期をつないでいれば、Drive の、アプリ専用の置き場（appDataFolder。マイドライブには出ない）を通して、
+     ほかの端末とそろえる（v64。下の K.sync）
    ・どの文の音声かは、文そのものを鍵にして覚える。句読点と空白の違いは同じ文とみなす
    読み込んだだけでは何もしない（使わない人の端末に、空の置き場を作らない）。
    ============================================================ */
@@ -108,7 +109,9 @@ K.make = async (blob, opt) => {
 };
 
 /* ── 端末の中の置き場 ──────────────────────────
-   MARK は「音声がある」の印。変えるたびに書き換えるので、ほかのタブは storage の知らせで読み直せる。 */
+   MARK は「置き場がある」の印。変えるたびに書き換えるので、ほかのタブは storage の知らせで読み直せる。
+   外したときは、消すかわりに「いつ外したか」だけを同じ鍵で残す（v64。{ k, at, del:1 }）。残さないと、
+   次の同期で、Drive にある音声がまた付いてしまう。 */
 K.MARK = "nk:voiceClipsAt";
 const DB = "nk-voice-clips", STORE = "clips";
 const has = () => { try { return !!localStorage.getItem(K.MARK); } catch (e) { return false; } };
@@ -134,35 +137,139 @@ const run = async (mode, fn) => {
 const good = c => !!c && typeof c.k === "string" && !!c.k && c.pcm instanceof ArrayBuffer && c.pcm.byteLength > 1 && c.sr >= 8000 && c.sr <= 96000;
 /** 置いてある音声 [{ k:鍵, t:文, sr, d:秒, pcm, src:'rec'|'file', name, at }] */
 K.all = async () => has() ? (await run("readonly", s => s.getAll()) || []).filter(good) : [];
-/** 置く（同じ文の前の音声は置き換わる）。入らなければ、画面に出せる文を持つ例外 */
-K.put = async list => {
+/** 書き込む。how:
+ *   "mine" … この端末で付けた・外した。前のものより必ず新しい時刻にする（時計がずれた端末で付けたものにも負けないように）
+ *   "sync" … ほかの端末のもの。こちらのほうが新しければ書かない（送り受けの間に、この端末で付け直した・外したとき）
+ *   なし   … そのまま入れる（取り込み）
+ *  書いた数を返す。入らなければ、画面に出せる文を持つ例外 */
+const write = async (list, how) => {
   // 印が書けないと、次に開いたときに音声が見えない。初めてのときは先に書いて、書けることを確かめる
   const first = !has();
   if (first && !mark(stamp())) throw err(FULL);
-  try { await run("readwrite", s => { list.forEach(c => s.put(c)); }); }
-  catch (e) { if (first) mark(""); throw err(FULL); }
-  mark(stamp());
+  let n = 0;
+  try {
+    await run("readwrite", s => {
+      list.forEach(c => {
+        const q = s.get(c.k);
+        q.onsuccess = () => {
+          const old = (q.result && +q.result.at) || 0;
+          if (how === "sync" && old >= c.at) return;
+          if (how === "mine") c.at = Math.max(Date.now(), old + 1);
+          try { s.put(c); n++; } catch (e) { try { s.transaction.abort(); } catch (e2) {} }
+        };
+      });
+    });
+  } catch (e) { if (first) mark(""); throw err(FULL); }
+  if (n) mark(stamp());
   // 空きが足りなくなったときに、ブラウザがまとめて消す対象から外してもらう（断られても困らない）
-  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(null, () => {}); } catch (e) {}
+  try { if (n && navigator.storage && navigator.storage.persist) navigator.storage.persist().then(null, () => {}); } catch (e) {}
+  return n;
 };
-K.del = async keys => { await run("readwrite", s => { keys.forEach(k => s.delete(k)); }); mark((await run("readonly", s => s.count())) ? stamp() : ""); };
+/** 付ける（同じ文の前の音声は置き換わる） */
+K.put = list => write(list, "mine");
+/** 外す */
+K.del = keys => write(keys.map(k => ({ k, del: 1 })), "mine");
 
 /* ── まとめて書き出す・取り込む ── */
 const toB64 = buf => { const u = new Uint8Array(buf); let s = ""; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode.apply(null, u.subarray(i, i + 32768)); return btoa(s); };
 const fromB64 = b => { const s = atob(b), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; };
 K.dump = async () => (await K.all()).map(c => ({ t: c.t, sr: c.sr, src: c.src, name: c.name, at: c.at, b64: toB64(c.pcm) }));
+/** 外から来た音声（バックアップ・Drive）の形を確かめる。使えなければ null */
+const clean = (x, pcm) => {
+  const c = { k: K.key(x.t), t: String(x.t), sr: +x.sr, d: (pcm.byteLength >> 1) / +x.sr, pcm,
+              src: x.src === "rec" ? "rec" : "file", name: String(x.name || ""), at: +x.at || Date.now() };
+  return good(c) && pcm.byteLength % 2 === 0 && c.d <= K.MAX_SEC + 1 ? c : null;
+};
 /** dump の中身を足す（同じ文のものは置き換える）。壊れたものは飛ばす。入れた数を返す */
 K.restore = async list => {
   const ok = [];
-  (Array.isArray(list) ? list : []).forEach(x => {
-    try {
-      const pcm = fromB64(x.b64), c = { k: K.key(x.t), t: String(x.t), sr: +x.sr, d: (pcm.byteLength >> 1) / +x.sr, pcm,
-                                        src: x.src === "rec" ? "rec" : "file", name: String(x.name || ""), at: +x.at || Date.now() };
-      if (good(c) && pcm.byteLength % 2 === 0 && c.d <= K.MAX_SEC + 1) ok.push(c);
-    } catch (e) {}
-  });
-  if (ok.length) await K.put(ok);
+  (Array.isArray(list) ? list : []).forEach(x => { try { const c = clean(x, fromB64(x.b64)); if (c) ok.push(c); } catch (e) {} });
+  if (ok.length) await write(ok);
   return ok.length;
+};
+
+/* ── ほかの端末とそろえる（v64）────────────────────
+   音声1つを、Drive の appDataFolder の1ファイルにする。名前は nk-voice-（文の鍵のハッシュ）。
+   appProperties に at（付けた時刻）、外したものは del を付ける（中身は無いのと同じ）。
+   ・同じ文のものは、at の新しいほうを使う。「外した」も同じように比べるので、外したことも伝わる
+   ・ファイルは書き換えない。変えるたびに新しく作ってから、前のものを消す。途中で切れても、時刻と中身が食い違わない
+   ・送り受けは1つずつ済むので、途中で切れても、次の同期で残りから続く */
+const PRE = "nk-voice-", MIME = "application/octet-stream";
+const hash = async k => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(k))).subarray(0, 16),
+  b => b.toString(16).padStart(2, "0")).join("");
+/** 中身の形: 見出しの長さ（4バイト）・見出し（JSON）・音 */
+const pack = c => {
+  const h = new TextEncoder().encode(JSON.stringify({ t: c.t, sr: c.sr, src: c.src, name: c.name, at: c.at })), n = new DataView(new ArrayBuffer(4));
+  n.setUint32(0, h.length, true);
+  return new Blob([n.buffer, h, c.pcm], { type: MIME });
+};
+const unpack = b => { const n = new DataView(b).getUint32(0, true); return clean(JSON.parse(new TextDecoder().decode(new Uint8Array(b, 4, n))), b.slice(4 + n)); };
+const sent = Object.create(null);   // このページで送ったばかりのもの。作った直後のファイルは、一覧にすぐ出ないことがある
+const broken = Object.create(null); // 読めなかったファイル（このページでは取り直さない）
+/** 3つずつ進める。電波・ログイン・空きの問題なら、そこでやめる（残りも同じことになる） */
+const each = async (list, fn) => {
+  let i = 0, bad = null, stop = false;
+  const go = async () => {
+    while (i < list.length && !stop) {
+      try { await fn(list[i++]); }
+      catch (e) { const s = e && e.status; bad = bad || e; if (!s || s === 401 || s === 403 || s === 429 || s >= 500) stop = true; }
+    }
+  };
+  await Promise.all([go(), go(), go()]);
+  if (bad) throw bad;
+};
+/** そろえる。step(済んだ数, 全部の数) は進むたびに呼ぶ。返り値 { got:付いた数, gone:外れた数, sent:送った数 } */
+K.sync = (tok, step) => {
+  const D = window.NKSync.drive, res = { got: 0, gone: 0, sent: 0 };
+  return D.withLock("nk-voice", async () => {
+    const files = (await D.list(tok, { q: "name contains '" + PRE + "' and trashed=false", space: "appDataFolder", fields: "id,name,appProperties" }))
+      .map(f => ({ id: f.id, h: String(f.name || "").slice(PRE.length), at: +(f.appProperties || {}).at, del: !!(f.appProperties || {}).del, pre: String(f.name || "").startsWith(PRE) }))
+      .filter(f => f.pre && /^[0-9a-f]{32}$/.test(f.h) && f.at > 0);
+    for (const h in sent) if (Date.now() - sent[h].t < 600000 && !files.some(f => f.id === sent[h].id)) files.push(Object.assign({ mem: 1 }, sent[h]));
+    const best = Object.create(null), old = [];
+    const drop = f => { if (!f.mem) old.push(f.id); };     // 一覧にあるものだけ。無いものは、もうほかの端末が片付けたか、次の一覧に出る
+    files.forEach(f => {                                   // 2台が同時に送ると、同じ文のものが2つできる。どの端末でも同じほうを残す
+      const b = best[f.h];
+      if (b && (b.at > f.at || (b.at === f.at && b.id < f.id))) { drop(f); return; }
+      if (b) drop(b);
+      best[f.h] = f;
+    });
+    const mine = Object.create(null), pull = [], push = [];
+    for (const c of has() ? (await run("readonly", s => s.getAll())) || [] : []) {
+      if (!c || !c.k || !(c.del || good(c))) continue;
+      const h = await hash(c.k), r = best[h], at = +c.at || 1;
+      mine[h] = 1;
+      if (r && r.at > at) pull.push({ r, k: c.k });
+      else if ((!r || r.at < at) && !(c.del && (!r || r.del))) push.push({ r, h, k: c.k });   // 送っていないものを外しただけなら、伝えることは無い
+    }
+    for (const h in best) if (!mine[h] && !best[h].del && !broken[best[h].id]) pull.push({ r: best[h] });
+    const all = pull.length + push.length;
+    let n = 0;
+    const next = () => { n++; if (step) step(n, all); };
+    if (all && step) step(0, all);
+    await each(pull, async x => {
+      if (x.r.del) { const w = await write([{ k: x.k, at: x.r.at, del: 1 }], "sync"); res.gone += w; }
+      else if (!broken[x.r.id]) {
+        let b = null, c = null;
+        try { b = await bufOf(await D.download(tok, x.r.id, "blob")); } catch (e) { if (e && e.status === 404) return; throw e; }   // ほかの端末が、いま付け直した
+        try { c = unpack(b); } catch (e) {}
+        if (!c || (await hash(c.k)) !== x.r.h) broken[x.r.id] = 1;
+        else { c.at = x.r.at; const w = await write([c], "sync"); res.got += w; }   // 足すのは待ったあと（3つ並べて進めるので）
+      }
+      next();
+    });
+    await each(push, async x => {
+      const c = await run("readonly", s => s.get(x.k));    // 送る直前のもの（一覧を待つ間に付け直したかもしれない）
+      if (!c || (c.del && (!x.r || x.r.del))) return;
+      const at = +c.at || 1, p = { at: String(at) };
+      if (c.del) p.del = "1";
+      const r = await D.upload(tok, { name: PRE + x.h, space: "appDataFolder", mime: MIME, appProperties: p, content: c.del ? "0" : pack(c) });
+      if (r && r.id) { sent[x.h] = { id: r.id, h: x.h, at, del: !!c.del, t: Date.now() }; if (x.r) drop(x.r); }
+      res.sent++; next();
+    });
+    await each(old, id => D.remove(tok, id).catch(() => {}));   // 消せなければ、次の同期でまた消す
+    return res;
+  });
 };
 window.NKClips = K;
 })();
