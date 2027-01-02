@@ -181,6 +181,10 @@ header{margin-bottom:16px}
 .crow .cs.on{color:var(--leaf)}
 .crow .cs.live{color:var(--warn)}
 #clipSum{margin:12px 0}
+#clipSets{margin:0 0 12px}
+#clipTabs{margin:14px 0 8px}
+#clipSets .chip,#clipTabs .chip{min-height:38px;overflow-wrap:anywhere;text-align:left}
+.chip:disabled{opacity:.4;cursor:default}
 #clips .opt .n,#clips .opt .d{display:block}
 .cbtns{display:flex;flex-wrap:wrap;gap:6px}
 .cbtns .tiny.go{border-color:var(--leaf);color:var(--leaf)}
@@ -328,6 +332,7 @@ header{margin-bottom:16px}
 
     <div class="card">
       <p class="ttl">声</p>
+      <div id="clipSets" class="chips" role="group" aria-label="だれの声で読むか" style="display:none"></div>
       <div id="voiceBox" style="display:none">
         <select id="voiceSel" class="vsel" aria-label="読み上げの声"></select>
         <p class="note" id="voiceNow" style="margin-top:7px"></p>
@@ -380,9 +385,11 @@ header{margin-bottom:16px}
     <h2>読み上げの音声</h2>
     <button class="tiny" id="clipClose" type="button">とじる</button>
   </div>
-  <p class="note" style="margin-top:0">文ごとに、録音した声や音声ファイルを付けられます。付けた文はその音声で流れ、付けていない文は端末の声で読みます。</p>
+  <p class="note" style="margin-top:0">文ごとに、録音した声や音声ファイルを付けられます。付けた文はその音声で流れ、付けていない文は端末の声で読みます。声（キャラなど）ごとに分けておくと、押すだけで切り替えられます。</p>
   <p class="note">付けた音声には、声の高さ・速さの設定と「ゆっくり」は効きません。Googleドライブの同期をつないでいれば、ほかの端末にも届きます（音声はご自分のドライブの、マイドライブには出ない場所に置きます）。</p>
   <div id="clipSyncRow" style="display:none"><p class="note" id="clipSync" role="status" style="margin-bottom:6px"></p><button class="tiny" id="clipSyncNow" type="button">☁ いますぐ同期</button></div>
+  <div class="chips" id="clipTabs" role="group" aria-label="声の切り替え"></div>
+  <div class="cbtns"><button class="tiny" id="clipAdd" type="button">＋ 声を追加（キャラごとなど）</button><button class="tiny" id="clipName" type="button">名前を変える</button></div>
   <label class="opt"><input type="checkbox" id="clipUse"><span class="t"><span class="n">付けた音声を使う</span><span class="d">外すと、音声は残したまま、この端末ではすべて端末の声で読みます。</span></span></label>
   <p class="note" id="clipSum" role="status"></p>
   <div id="clipBody"></div>
@@ -644,7 +651,7 @@ loadScript();
 
 /* ══════ 設定 ══════ */
 var C={steps:{heavy:true},hand:"R",pace:1,bg:"",bgVol:18,wake:true,gateSeen:false,vPitch:1,vRate:0.9,
-       advance:"tap",stageMin:3,posture:"",clips:true};
+       advance:"tap",stageMin:3,posture:"",clips:true,clipSet:""};
 var rateSaved=false;
 try{
   var o=JSON.parse(store.get(CFG_KEY)||"null");
@@ -657,6 +664,7 @@ try{
     if(typeof o.wake==="boolean")C.wake=o.wake;
     if(typeof o.gateSeen==="boolean")C.gateSeen=o.gateSeen;
     if(typeof o.clips==="boolean")C.clips=o.clips;
+    if(typeof o.clipSet==="string")C.clipSet=o.clipSet;
     if(o.advance==="tap"||o.advance==="time")C.advance=o.advance;
     if(o.posture===""||postureOf(o.posture))C.posture=o.posture;
     if(typeof o.stageMin==="number"&&isFinite(o.stageMin))C.stageMin=Math.min(30,Math.max(0,Math.round(o.stageMin)));
@@ -1047,7 +1055,10 @@ function stopSpeech(){
    鳴らすのは合図音と同じ AudioContext。「はじめる」を押したときに使えるようにしてあるので、
    iPhone でも、時間がたってから始まる行が断られない（<audio> は操作のたびに許しが要る）。 */
 var NKC=window.NKClips||null;            // 古い部品が残っているときは無い（これまでどおり端末の声で読む）
-var clipMap=Object.create(null);         // 鍵 → 音声
+var clipMap=Object.create(null);         // 選んでいる声の、文の鍵 → 音声
+var clipAll=[];                          // 付いている音声すべて（どの声のものも。v64）
+var clipNames=Object.create(null);       // 声 → 名前
+var clipSets=[{v:"",name:"音声1"}];      // 声の並び。1つはかならずある
 var clipNow=null;                        // いま流している音声
 /* この文に付いている音声。clipFor は、設定で切ってあるときは無いものとして扱う */
 function clipOf(t){ var k=NKC?NKC.key(dispText(t)):""; return (k&&clipMap[k])||null; }
@@ -3074,6 +3085,49 @@ var clipRec=null;         // 録音中 {row, st:"ask"|"rec", stream, mr, chunks,
 var clipBusy="";          // 読み込んでいる文の鍵
 var clipListenK="";       // 聞いている文の鍵
 var clipPick=null;        // ファイルを選んでいる行
+/* ── 声の切り替え（v64）── 声（キャラなど）ごとに、音声の組を分けて持つ。どれを使うかは端末ごとの設定（C.clipSet） */
+function clipSetNow(){ return clipSets.some(function(s){ return s.v===C.clipSet; })?C.clipSet:clipSets[0].v; }   // 選んでいた声が、ほかの端末で消された
+function clipSetName(v){ return clipSets.filter(function(s){ return s.v===v; })[0].name; }
+/* 声の並びと、選んでいる声の音声をそろえる。音声・名前・選んだ声が変わるたびに呼ぶ */
+function clipArrange(){
+  var l=Object.assign(Object.create(null),clipNames);
+  clipAll.forEach(function(c){ if(!l[c.v])l[c.v]=c.v?"名前のない声":"音声1"; });   // 名前だけが消えていても、音声は見えるように
+  var vs=Object.keys(l).sort();
+  clipSets=vs.length?vs.map(function(v){ return {v:v,name:l[v]}; }):[{v:"",name:"音声1"}];
+  var now=clipSetNow(), m=Object.create(null);
+  clipAll.forEach(function(c){ if(c.v===now)m[c.s]=c; });
+  clipMap=m;
+}
+/* v＝使う声。null なら端末の声 */
+function clipChoose(v){
+  C.clips=v!==null; if(v!==null)C.clipSet=v;
+  saveCfg(); clipArrange(); clipChanged();
+}
+/* 声の名前を並べたボタン。並びが変わったときだけ作り直す（押したボタンの選択が外れないように） */
+function clipChips(id,list,now,off){
+  var e=$(id), sig=JSON.stringify(list);
+  if(e.getAttribute("data-sig")!==sig){
+    e.setAttribute("data-sig",sig);
+    e.innerHTML=list.map(function(s,i){ return '<button type="button" class="chip" data-i="'+i+'">'+esc(s.name)+'</button>'; }).join("");
+  }
+  Array.prototype.forEach.call(e.children,function(b,i){ var on=list[i].v===now; b.classList.toggle("on",on); b.setAttribute("aria-pressed",on?"true":"false"); b.disabled=!!off; });
+}
+function clipHome(){ return [{v:null,name:"端末の声"}].concat(clipSets); }
+function clipAskName(msg,now){ var n=window.prompt(msg,now); return n===null?"":n.trim().slice(0,NKC.NAME_MAX); }
+function clipSetNew(){
+  var n=clipAskName("声の名前（例: 自分の声・キャラの名前）",""); if(!n)return;
+  NKC.name(n).then(function(v){
+    clipNames[v]=n;
+    if(!clipAll.length&&!clipNames[""])toast("「"+n+"」を作りました。文ごとに音声を付けてください。",5000);
+    else toast("「"+n+"」を作りました。「"+clipSetName(clipSetNow())+"」の音声は、そのまま残っています。",6000);
+    clipTouch(); clipChoose(v);
+  },clipSetErr);
+}
+function clipSetErr(e){ toast(e&&e.nk?e.message+"。":"保存できませんでした。もう一度お試しください。",6000); }
+function clipSetRename(){
+  var v=clipSetNow(), old=clipSetName(v), n=clipAskName("声の名前",old); if(!n||n===old)return;
+  NKC.name(n,v).then(function(){ clipNames[v]=n; clipArrange(); clipTouch(); clipChanged(); },clipSetErr);
+}
 function clipsOpen(){ return $("clips").style.display==="block"; }
 function clipMark(say){ return NKC?'<span class="cm" title="音声が付いています"'+(clipOf(expand({say:say}))?'':' hidden')+'>🎙</span>':''; }
 function clipRecOK(){
@@ -3098,6 +3152,7 @@ function clipList(){
 function clipMainRows(l){ return l.main.reduce(function(a,g){ return a.concat(g.rows); },[]); }
 function fmtMB(b){ return b<104858?"0.1MB未満":(b/1048576).toFixed(1)+"MB"; }
 function clipRowHtml(r,n){
+  r.v=clipSetNow();                                         // 付けている途中で声が変わっても、押したときの声に付ける
   var i=clipRows.push(r)-1, cp=clipMap[r.k], me=clipRec&&clipRec.row.k===r.k, b="", s, cls="";
   var btn=function(act,txt,c,off){ return '<button type="button" class="tiny'+(c?' '+c:'')+'" data-act="'+act+'" data-i="'+i+'"'+(off?' disabled':'')+' aria-label="'+esc(txt+"："+r.t)+'">'+txt+'</button>'; };
   if(me){
@@ -3140,10 +3195,14 @@ function clipPaint(){
   $("clipSum").textContent=rows.length+"文のうち"+on+"文に、音声が付いています"+(size?"（あわせて"+fmtMB(size)+"）":"")+"。"
     +(clipRecOK()?"":"この端末では録音できないため、音声ファイルを選んでください。");
   $("clipUse").checked=C.clips!==false;
+  var busy=!!clipRec||!!clipBusy, many=clipSets.length>1;
+  clipChips("clipTabs",clipSets,clipSetNow(),busy);
+  $("clipAdd").disabled=$("clipName").disabled=busy;
+  $("clipClear").textContent=many?"「"+clipSetName(clipSetNow())+"」を消す":"音声をすべて外す";
   clipSyncNote();
   $("clipCopy").textContent="文の一覧をコピー（"+rows.length+"文）";
-  $("clipClear").style.display=size?"":"none";
-  $("clipClear").disabled=!!clipRec||!!clipBusy;
+  $("clipClear").style.display=size||many?"":"none";
+  $("clipClear").disabled=busy;
   clipTick();
   if(fk){
     var same=Array.prototype.filter.call($("clipBody").querySelectorAll("button"),function(x){ return !x.disabled&&clipRows[+x.getAttribute("data-i")].k===fk; });
@@ -3154,9 +3213,11 @@ function clipPaint(){
 /* 設定の画面（声のカード）に出す一言 */
 function clipNote(){
   if(!NKC)return;
-  var rows=clipMainRows(clipList()), on=rows.filter(function(r){ return clipMap[r.k]; }).length;
-  $("clipNow").textContent=!Object.keys(clipMap).length?"文ごとに、録音した声や音声ファイルに差し替えられます。"
-    :C.clips===false?"音声は付いていますが、使わない設定です。":rows.length+"文のうち"+on+"文は、付けた音声で流れます。";
+  var rows=clipMainRows(clipList()), on=rows.filter(function(r){ return clipMap[r.k]; }).length, any=clipAll.length||clipSets.length>1;
+  $("clipSets").style.display=any?"":"none";                // 使っていない人には出さない
+  clipChips("clipSets",clipHome(),C.clips===false?null:clipSetNow());
+  $("clipNow").textContent=!any?"文ごとに、録音した声や音声ファイルに差し替えられます。"
+    :C.clips===false?"音声は付いていますが、使わない設定です。":!Object.keys(clipMap).length?"「"+clipSetName(clipSetNow())+"」には、まだ音声が付いていません。端末の声で読みます。":rows.length+"文のうち"+on+"文は、付けた音声で流れます。";
 }
 /* 音声が変わったあと。かかる時間の見積りも変わる */
 function clipChanged(){
@@ -3167,11 +3228,7 @@ function clipChanged(){
 function clipRemark(inp){ var m=inp.parentNode.querySelector(".cm"); if(m)m.hidden=!clipOf(expand({say:inp.value})); }
 function clipsLoad(){
   if(!NKC)return;
-  NKC.all().then(function(a){
-    var m=Object.create(null);
-    a.forEach(function(c){ m[c.k]=c; });
-    clipMap=m; clipChanged();
-  },function(){});
+  NKC.load().then(function(d){ clipAll=d.clips; clipNames=d.names; clipArrange(); clipChanged(); },function(){});
 }
 function clipListenEnd(){ clipListenK=""; audioRole(false); clipPaint(); }
 /* 聞く。音声が無い文は端末の声で読む（くらべられるように） */
@@ -3186,8 +3243,11 @@ function clipListen(r){
 function clipSave(r,blob,src,name){
   clipBusy=r.k; clipPaint();
   return NKC.make(blob,{rec:src==="rec"}).then(function(c){
-    c.k=r.k; c.t=r.t; c.src=src; c.name=name||"";
-    return NKC.put([c]).then(function(){ clipMap[r.k]=c; clipTouch(); return true; });
+    c.k=NKC.id(r.v,r.t); c.t=r.t; c.src=src; c.name=name||"";
+    return NKC.put([c]).then(function(){
+      c.v=r.v; c.s=r.k;
+      clipAll=clipAll.filter(function(x){ return x.k!==c.k; }).concat(c); clipArrange(); clipTouch(); return true;
+    });
   }).catch(function(e){ toast(e&&e.nk?e.message+"。":"音声を付けられませんでした。もう一度お試しください。",7000); return false; }).then(function(ok){
     clipBusy=""; clipChanged();
     if(ok){ toast("音声を付けました。",3000); if(clipsOpen()&&!clipRec&&!pageHidden())clipListen(r); }   // そのまま流して、確かめてもらう
@@ -3251,9 +3311,16 @@ function clipTick(){
   if(s>=NKC.MAX_SEC)clipRecStop(true);
 }
 function clipAway(){ return sync&&sync.status().phase!=="off"?"同期しているほかの端末からも消えます。":""; }
-function clipDel(keys,msg){
+/* 音声（cs）を外す。v を渡したら、声の名前も消す */
+function clipDel(cs,msg,v){
   stopSpeech(); clipListenK="";
-  NKC.del(keys).then(function(){ keys.forEach(function(k){ delete clipMap[k]; }); clipTouch(); clipChanged(); toast(msg,3500); },
+  var ks=cs.map(function(c){ return c.k; });
+  if(v!==undefined&&clipNames[v])ks.push(NKC.nameKey(v));
+  NKC.del(ks).then(function(){
+    clipAll=clipAll.filter(function(c){ return ks.indexOf(c.k)<0; });
+    if(v!==undefined)delete clipNames[v];
+    clipArrange(); C.clipSet=clipSetNow(); saveCfg(); clipTouch(); clipChanged(); toast(msg,3500);
+  },
     function(){ toast("外せませんでした。もう一度お試しください。",5000); clipPaint(); });
 }
 /* ── ほかの端末とそろえる（v64）── 送り受けは voice-clips.js の NKClips.sync。記録と誘導文の同期が済んだあとに、sync.js から呼ばれる */
@@ -3264,7 +3331,7 @@ function clipsSync(tok){
   if(!NKC||!NKC.sync)return null;
   var D=NKSync.drive, t=D.tokenRead(D.SCOPES.appdata), m0=store.get(NKC.MARK);
   if(!t&&D.tokenRead()){                                    // ログインのときに、アプリ専用の置き場を使う許可が外されていた
-    if(!Object.keys(clipMap).length)return null;            // 音声を使っていない人の同期は、止めない
+    if(!clipAll.length)return null;                         // 音声を使っていない人の同期は、止めない
     throw Object.assign(new Error("音声を同期する許可がありません。次にGoogleにログインするときに、すべての項目を許可してください"),{nk:true});
   }
   var end=function(){ clipStep=""; if(store.get(NKC.MARK)!==m0)clipsLoad(); };   // 途中で切れても、そこまでに届いた分は使う
@@ -3299,6 +3366,13 @@ function clipsInit(){
     ($(edIsOpen()?"edClips":"clipOpen")).focus({preventScroll:true});
   });
   $("clipSyncNow").addEventListener("click",function(){ if(sync)sync.syncNow().catch(function(){}); });   // 押した処理の中で呼ぶ（ログイン画面を出せるように）
+  $("clipSets").addEventListener("click",function(e){ var b=e.target.closest("button"); if(b)clipChoose(clipHome()[+b.getAttribute("data-i")].v); });
+  $("clipTabs").addEventListener("click",function(e){
+    var b=e.target.closest("button"); if(!b)return;
+    stopSpeech(); clipListenK=""; audioRole(false); clipChoose(clipSets[+b.getAttribute("data-i")].v);
+  });
+  $("clipAdd").addEventListener("click",clipSetNew);
+  $("clipName").addEventListener("click",clipSetRename);
   $("clipUse").addEventListener("change",function(e){ C.clips=e.target.checked; saveCfg(); renderPlan(); });
   $("clipBody").addEventListener("click",function(e){
     var b=e.target.closest("button[data-act]"), r=b&&clipRows[+b.getAttribute("data-i")], a=b&&b.getAttribute("data-act");
@@ -3308,7 +3382,7 @@ function clipsInit(){
     else if(a==="stop")clipRecStop(true);
     else if(a==="drop")clipRecStop(false);
     else if(a==="file"){ stopSpeech(); clipListenK=""; clipPaint(); clipPick=r; $("clipFile").click(); }
-    else if(a==="del"&&window.confirm("「"+r.t+"」の音声を"+(r.rest?"消し":"外し")+"ますか？（"+clipAway()+"元に戻せません）"))clipDel([r.k],r.rest?"消しました。":"外しました。端末の声で読みます。");
+    else if(a==="del"&&window.confirm("「"+r.t+"」の音声を"+(r.rest?"消し":"外し")+"ますか？（"+clipAway()+"元に戻せません）"))clipDel([clipMap[r.k]],r.rest?"消しました。":"外しました。端末の声で読みます。");
   });
   $("clipFile").addEventListener("change",function(e){
     var f=e.target.files&&e.target.files[0], r=clipPick;
@@ -3317,8 +3391,9 @@ function clipsInit(){
     e.target.value="";
   });
   $("clipClear").addEventListener("click",function(){
-    var ks=Object.keys(clipMap);
-    if(ks.length&&window.confirm("付けた音声（"+ks.length+"件）を、すべて消しますか？（"+clipAway()+"元に戻せません）"))clipDel(ks,"音声をすべて外しました。");
+    var v=clipSetNow(), cs=clipAll.filter(function(c){ return c.v===v; }), n=clipSetName(v);
+    if(clipSets.length>1){ if(window.confirm("「"+n+"」と、その音声（"+cs.length+"件）を消しますか？（"+clipAway()+"元に戻せません）"))clipDel(cs,"「"+n+"」を消しました。",v); }
+    else if(cs.length&&window.confirm("付けた音声（"+cs.length+"件）を、すべて消しますか？（"+clipAway()+"元に戻せません）"))clipDel(cs,"音声をすべて外しました。");
   });
   $("clipCopy").addEventListener("click",function(){
     var t=clipMainRows(clipList()).map(function(r){ return r.t; }).join("\n"), p;
@@ -3420,7 +3495,7 @@ if(window.NKSync){
     // ところに出て、練習が止まっていた）。それ以外の所を押したときに出す
     canAsk:function(e){
       var t=e.target;
-      return !R&&!(t&&t.closest&&t.closest("#startBtn,#quickBtn,#tryBtn,#voiceTest,#resume,#gate,#recCard,#clips,#clipOpen,#edClips"));
+      return !R&&!(t&&t.closest&&t.closest("#startBtn,#quickBtn,#tryBtn,#voiceTest,#resume,#gate,#recCard,#clips,#clipOpen,#edClips,#clipSets"));
     }});
   sync.onChange(paintSync); sync.onChange(clipSyncNote);
   var br=NKSync.bridge({app:"autogenic",label:"🌿 くつろぎ",hideSel:["#syncWrap"],

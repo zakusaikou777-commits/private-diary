@@ -1,4 +1,4 @@
-/* くつろぎ「読み上げの音声」を、端末どうしでそろえる（v64）の検証（配布には不要。要 playwright）
+/* くつろぎ「読み上げの音声」の、声の切り替えと端末どうしの同期（v64）の検証（配布には不要。要 playwright）
      node .tools/test-fix-clipsync64.mjs            … 全部（節ごとに並べて動かす。30秒ほど）
      node .tools/test-fix-clipsync64.mjs --root=DIR … 別の場所のファイルで
      node .tools/test-fix-clipsync64.mjs a c        … 一部だけ
@@ -6,7 +6,8 @@
    1台＝ブラウザのコンテキスト1つ。同じ偽の Drive（lib/fake-drive.mjs）を見せて、PC とスマホの代わりにする。
    a 付けた音声が届いて流れる     b 付け直す・外す          c 両方で変えた・時計がずれている
    d 2台が同時に送った           e 途中で切れた・ログイン切れ  f つないでいない・自動同期OFF・許可が無い
-   g 壊れたファイル              h 送り受けの最中に変えた      i 使っていない人・入口の中・取り込み */
+   g 壊れたファイル              h 送り受けの最中に変えた      i 使っていない人・入口の中・取り込み
+   j 声を足して切り替える         k 声を足す・名前・消すが伝わる  l 書き出し・v63 の音声・名前だけ消えた声 */
 import path from "node:path";
 import { startServer, launch, newDevice, makeChecker, collectErrors, waitFor, sleep, ROOT } from "./lib/harness.mjs";
 import { createFakeDrive } from "./lib/fake-drive.mjs";
@@ -40,6 +41,7 @@ function INIT(arg) {
     speak(u) { T.log.push(u.text); setTimeout(() => { if (u.onstart) u.onstart({}); setTimeout(() => u.onend && u.onend({}), 80); }, 0); }, cancel() {} } });
   const P = AudioContext.prototype, cs = BaseAudioContext.prototype.createBufferSource;
   P.createBufferSource = function () { const s = cs.call(this), st = s.start.bind(s); s.start = (...a) => { T.log.push("♪" + s.buffer.duration.toFixed(1)); return st(...a); }; return s; };
+  window.prompt = (m, d) => { T.asked = [m, d]; return T.answer === undefined ? null : T.answer; };
   window.confirm = (m) => { T.confirm.push(m); return true; };
 }
 const srv = await startServer(root);
@@ -75,6 +77,13 @@ function wrap(page, F, errs) {
     mark: () => F.evaluate((k) => localStorage.getItem(k), MARK),
     /** この端末に付いている音声 { 文: 名前 } */
     has: () => F.evaluate(async () => Object.fromEntries((await NKClips.all()).map((c) => [c.t, c.name]).sort())),
+    /** 声ごとの音声 { 声の名前: [ファイル名…] } */
+    sets: () => F.evaluate(async () => { const d = await NKClips.load(), o = {}; for (const v in d.names) o[d.names[v]] = []; d.clips.forEach((c) => { const n = d.names[c.v] || "?" + c.v; (o[n] = o[n] || []).push(c.name); }); for (const k in o) o[k].sort(); return o; }),
+    /** 並んでいる声のボタン（選んでいるものに * ） */
+    chips: (id = "clipSets") => F.evaluate((i) => [...document.querySelectorAll("#" + i + " .chip")].map((b) => b.textContent + (b.classList.contains("on") && b.getAttribute("aria-pressed") === "true" ? "*" : "")), id),
+    tap: (name, id = "clipSets") => F.locator("#" + id + " .chip", { hasText: new RegExp("^" + name + "$") }).click(),
+    add: async (name, btn = "#clipAdd") => { const m = await P.mark(); await F.evaluate((n) => { window.__t.answer = n; }, name); await F.click(btn); await waitFor(async () => (await P.mark()) !== m); await sleep(60); },
+    play: async () => { await F.evaluate(() => { window.__t.log.length = 0; }); await page.click("#startBtn"); await F.waitForFunction(() => window.__t.log.length >= 5, null, { timeout: 15000 }); await F.waitForFunction(() => document.getElementById("run").style.display !== "block", null, { timeout: 15000 }); return F.evaluate(() => window.__t.log); },
     note: () => F.textContent("#clipSync"),
     toast: () => F.evaluate(() => { const t = document.getElementById("toast"); return t.style.display === "block" ? t.textContent : ""; }),
     idle: () => waitFor(async () => !/同期しています/.test(await P.note()), { timeout: 20000, label: "同期の終わり" }),
@@ -302,6 +311,77 @@ const S = {
     await Q.F.evaluate(() => document.getElementById("clipOpen").click()); const w = await Q.F.evaluate(() => document.getElementById("clips").scrollWidth <= document.getElementById("clips").clientWidth);
     ok(w, "スマホの幅で、横にはみ出さない");
     await fin("i2", P, Q); await pc.close(); await ph.close();
+  }
+  ,
+  j: async () => {
+    const drive = createFakeDrive(), pc = await device(drive, { auto: false }), P = await start(pc);
+    ok(!(await P.F.isVisible("#clipSets")), "音声を使っていない人には、切り替えのボタンを出さない");
+    await P.show(); ok(eq(await P.chips("clipTabs"), ["音声1*"]), "はじめの声は1つ", await P.chips("clipTabs"));
+    await P.put(A, 1, "a1.wav"); await P.put(C, 1.5, "a2.wav");
+    await P.add("自分の声", "#clipName"); ok(eq(await P.chips("clipTabs"), ["自分の声*"]) && await P.F.evaluate(() => window.__t.asked[1]) === "音声1", "名前を変えられる", await P.chips("clipTabs"));
+    await P.add("  キャラB  "); ok(eq(await P.chips("clipTabs"), ["自分の声", "キャラB*"]), "声を足すと、その声に切り替わる", await P.chips("clipTabs"));
+    ok(/端末の声で読みます/.test(await P.row(A).locator(".cs").textContent()) && /^5文のうち0文/.test(await P.page.textContent("#clipSum").then((t) => t.replace(/^\d/, "5"))), "足したばかりの声には、音声は付いていない", await P.page.textContent("#clipSum"));
+    ok(/まだ音声が付いていません/.test(await P.page.textContent("#clipNow")), "「声」の欄にも、まだ付いていないと出る", await P.page.textContent("#clipNow"));
+    await P.put(A, 2, "b1.wav"); await P.put(B, 1.2, "b2.wav");
+    ok(eq(await P.sets(), { "自分の声": ["a1.wav", "a2.wav"], "キャラB": ["b1.wav", "b2.wav"] }), "同じ文に、声ごとに別の音声を持てる", await P.sets());
+    await P.page.click("#clipClose");
+    ok(eq(await P.chips(), ["端末の声", "自分の声", "キャラB*"]), "「声」の欄に、切り替えのボタンが並ぶ", await P.chips());
+    const b = await P.play(); ok(eq(b, ["♪2.0", "♪1.2", "みぎうでが、重たい", "戻します", "目を開けます"]), "選んだ声の音声で流れ、付いていない文は端末の声", b);
+    await P.page.waitForSelector("#startBtn", { state: "visible" });
+    await P.tap("自分の声"); ok(eq(await P.chips(), ["端末の声", "自分の声*", "キャラB"]), "1回押すだけで切り替わる", await P.chips());
+    const a = await P.play(); ok(eq(a, ["♪1.0", "落ち着いている", "♪1.5", "戻します", "目を開けます"]), "切り替えた声で流れる", a);
+    await P.tap("端末の声"); const d = await P.play(); ok(d.every((x) => x[0] !== "♪"), "「端末の声」にも1回で戻せる", d);
+    await P.page.reload(); await sleep(400); ok(eq(await P.chips(), ["端末の声*", "自分の声", "キャラB"]), "選んだ声は、開き直しても残る", await P.chips());
+    await P.tap("キャラB"); await P.page.reload(); await sleep(400); ok(eq(await P.chips(), ["端末の声", "自分の声", "キャラB*"]), "キャラの選択も残る", await P.chips());
+    // 一覧の中での切り替えと、消す
+    await P.show(); await P.tap("自分の声", "clipTabs"); ok(/a1\.wav/.test(await P.row(A).locator(".cs").textContent()), "一覧も、選んだ声のものに変わる");
+    await P.act(A, "del"); await waitFor(async () => (await P.sets())["自分の声"].length === 1); ok((await P.sets())["キャラB"].length === 2, "外すのは、選んでいる声の音声だけ", await P.sets());
+    await P.page.click("#clipClear"); await waitFor(async () => !(await P.sets())["自分の声"]);
+    ok(/「自分の声」と、その音声（1件）/.test(await P.F.evaluate(() => window.__t.confirm.at(-1))) && eq(await P.sets(), { "キャラB": ["b1.wav", "b2.wav"] }) && eq(await P.chips("clipTabs"), ["キャラB*"]), "声ごと消せる。ほかの声は残り、そちらに切り替わる", [await P.sets(), await P.chips("clipTabs")]);
+    await P.F.evaluate(() => { window.__t.answer = undefined; }); await P.page.click("#clipAdd"); await sleep(150); await P.F.evaluate(() => { window.__t.answer = "   "; }); await P.page.click("#clipAdd"); await sleep(150);
+    ok((await P.chips("clipTabs")).length === 1, "名前を入れずにやめたら、何も増えない");
+    await P.add('<img src=x onerror=alert(1)>とても長い名前'); ok(!(await P.page.$("#clipTabs img")) && (await P.chips("clipTabs"))[1].length <= 21, "名前の記号はただの文字。長すぎる名前は切る", await P.chips("clipTabs"));
+    await P.page.setViewportSize({ width: 320, height: 640 }); await P.add("あいうえおかきくけこさしすせそたちつてと");
+    ok(await P.F.evaluate(() => document.getElementById("clips").scrollWidth <= 320 && document.documentElement.scrollWidth <= 320), "長い名前が並んでも、幅320pxからはみ出さない");
+    await fin("j", P); await pc.close();
+  },
+  k: async () => {
+    const drive = createFakeDrive(), pc = await device(drive, { auto: false }), ph = await device(drive, { auto: false }), P = await start(pc), Q = await start(ph);
+    await P.show(); await P.put(A, 1, "a.wav"); await P.add("キャラB"); await P.put(A, 2, "b.wav"); await P.sync(); await Q.sync();
+    ok(eq(await Q.sets(), { "キャラB": ["b.wav"], "?": ["a.wav"] }) && eq(await Q.chips(), ["端末の声", "音声1*", "キャラB"]), "足した声が、名前も音声もスマホに届く", [await Q.sets(), await Q.chips()]);
+    ok(/音声 2件を付けました/.test(await Q.toast()), "知らせる件数は音声だけ（名前は数えない）", await Q.toast());
+    await P.tap("音声1", "clipTabs"); await P.sync(); await Q.tap("キャラB"); await Q.sync(); await P.sync();
+    ok(eq(await P.chips(), ["端末の声", "音声1*", "キャラB"]) && eq(await Q.chips(), ["端末の声", "音声1", "キャラB*"]), "どの声を使うかは端末ごと（押し替えても、もう片方は変わらない）", [await P.chips(), await Q.chips()]);
+    await Q.show(); await Q.add("めたん", "#clipName"); await Q.sync(); await P.sync();
+    ok(eq(await P.chips("clipTabs"), ["音声1*", "めたん"]), "名前を変えたことも伝わる", await P.chips("clipTabs"));
+    const u = ups(drive); await P.sync(); await Q.sync(); ok(ups(drive) === u, "変わっていなければ送らない", ups(drive) - u);
+    await P.tap("めたん", "clipTabs"); await P.page.click("#clipClear"); await waitFor(async () => !(await P.sets())["めたん"]); await P.sync(); await Q.sync();
+    ok(eq(await Q.chips("clipTabs"), ["音声1*"]) && eq(Object.values(await Q.has()), ["a.wav"]), "声ごと消すと、もう片方からも消え、残った声に切り替わる", [await Q.chips("clipTabs"), await Q.has()]);
+    await Q.page.reload(); await sleep(500); await Q.sync(); ok(eq(await Q.chips(), ["端末の声", "音声1*"]), "開き直しても戻ってこない", await Q.chips());
+    await fin("k", P, Q); await pc.close(); await ph.close();
+  },
+  l: async () => {
+    // v63 のままの置き場（鍵は文だけ）
+    const drive = createFakeDrive(), pc = await device(drive, { auto: false }), P = await start(pc);
+    await P.F.evaluate(async (k) => {
+      localStorage.setItem(k, "1"); const db = await new Promise((ok) => { const r = indexedDB.open("nk-voice-clips", 1); r.onupgradeneeded = () => r.result.createObjectStore("clips", { keyPath: "k" }); r.onsuccess = () => ok(r.result); });
+      await new Promise((ok) => { const t = db.transaction("clips", "readwrite"); t.objectStore("clips").put({ k: "始めます", t: "始めます。", sr: 24000, d: 1, pcm: new Int16Array(24000).fill(900).buffer, src: "file", name: "v63.wav", at: 1700000000000 }); t.oncomplete = ok; }); db.close();
+    }, MARK);
+    await P.page.reload(); await sleep(400);
+    ok(eq(await P.chips(), ["端末の声", "音声1*"]), "v63 で付けた音声は、はじめの声としてそのまま使える", await P.chips());
+    await P.show(); ok(/v63\.wav/.test(await P.row(A).locator(".cs").textContent()), "どの文のものかも、そのまま");
+    await P.add("キャラB"); await P.put(A, 1, "b.wav"); await P.put(B, 1, "b2.wav");
+    const dump = await P.F.evaluate(async () => JSON.stringify(await NKClips.dump()));
+    const ph = await device(drive, { auto: false }), Q = await start(ph); const n = await Q.F.evaluate(async (d) => NKClips.restore(JSON.parse(d)), dump); await Q.page.reload(); await sleep(400);
+    ok(n === 4 && eq(await Q.sets(), await P.sets()) && eq(await Q.chips(), ["端末の声", "音声1*", "キャラB"]), "書き出し・取り込みで、声の分けかたと名前も移る", [n, await Q.sets(), await Q.chips()]);
+    ok(await Q.F.evaluate(async () => NKClips.restore([{ set: 1, v: "../x", name: "x" }, { set: 1, v: "ab", name: "" }, { t: "始めます。", v: "A b", sr: 24000, b64: "AAAAAAAA" }, { t: "。", sr: 24000, b64: "AAAAAAAA" }, null, 3])) === 0, "形の違うものは入れない");
+    // 片方で声ごと消し、もう片方ではその声に足していた
+    await P.sync(); await Q.sync(); await Q.show(); await Q.tap("キャラB", "clipTabs"); await P.tap("キャラB", "clipTabs"); await P.page.click("#clipClear"); await waitFor(async () => !(await P.sets())["キャラB"]); await P.sync();
+    await Q.put(C, 1, "あとから.wav"); await Q.sync(); await P.sync();
+    ok(eq(await Q.chips("clipTabs"), ["音声1", "名前のない声*"]) && eq(await P.chips("clipTabs"), ["音声1*", "名前のない声"]), "消した声に、別の端末で足していた音声は失わない（名前のない声として残る）", [await Q.chips("clipTabs"), await P.chips("clipTabs")]);
+    await P.tap("名前のない声", "clipTabs"); await P.add("付け直し", "#clipName"); await P.sync(); await Q.sync();
+    ok(eq(await Q.chips("clipTabs"), ["音声1", "付け直し*"]), "名前を付け直せる", await Q.chips("clipTabs"));
+    await fin("l", P, Q); await pc.close(); await ph.close();
   }
 };
 const names = Object.keys(S).filter((k) => !only.length || only.includes(k));
