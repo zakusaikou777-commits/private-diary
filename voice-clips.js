@@ -130,48 +130,52 @@ K.join = cs => {
 
 /* ── ファイル名から、どの文の音声かを当てる（v64。まとめて選ぶとき）──
    音声を作るアプリの付ける名前は決まっていないので、次の順に見る。外れても、付ける前の一覧で直せる。
-   1. 名前に文が入っている。途中で切れた文（「右腕が、重…」）でもよい
-   2. 1つの文が「。」で分けて作られている（前のファイルの文の続き）→ 同じ文につなぐ
-   3. 番号（一覧の順）。文で分かったものと番号が食い違うときは、番号は使わない
+   1. 番号（一覧の順）。名前に文も入っていれば、どれも番号の文と合うときだけ使う
+   2. 名前に入っている文。途中で切れた文（「右腕が、重…」）でもよい。長く合うほうを選ぶ
+   3. 1つの文が「。」で分けて作られている（前のファイルの文の続き）→ 同じ文につなぐ
    names は名前の順に並べて渡す。texts は文（はじめの main 個が、番号の付く文）。
-   返り値は names と同じ並びの [{ i: 文の番号（分からなければ -1）, dup: 同じ文のファイルがほかにもある }] */
+   返り値は names と同じ並びの [{ i: 文の番号（分からなければ -1）, how }]。how … "num" 番号だけで当てた・
+   "near" 似た文がほかにもあり、名前では決めきれない・"dup" 同じ文のファイルがほかにもある（当てていない） */
 K.match = (names, texts, main) => {
-  const MIN = 4, files = names.map(n => {
+  const MIN = 4, PART = 3, files = names.map(n => {
     const b = String(n).normalize("NFKC").replace(/\.[^.]*$/, ""), s = b.replace(/(\s*\(\d+\)|\s*-\s*コピー)+$/, "");   // 2つ目に付く「 (1)」「 - コピー」は文ではない
     return { ks: s.split(/[_|\-]/).concat(s).map(K.key), nums: (b.match(/\d+/g) || []).map(Number) };
   });
   const keys = texts.map(K.key), parts = texts.map(t => String(t).split("。").map(K.key).filter(Boolean));
-  /** 名前と文の合いぐあい。文がまるごと入っていれば 1000 以上、途中までなら合った字数、合わなければ 0 */
+  /** 名前と文の合いぐあい。合った字数の2倍（文がまるごと入っていれば +1）。合わなければ 0 */
   const fit = (f, k, min) => Math.max(...f.ks.map(x => {
-    if (k.length >= min && x.includes(k)) return 1000 + k.length;
-    for (let n = Math.min(k.length, x.length); n >= min; n--) if (x.endsWith(k.slice(0, n))) return n;
+    if (x === k || (k.length >= min && x.includes(k))) return k.length * 2 + 1;   // 短い文は、名前がその文だけのとき
+    for (let n = Math.min(k.length, x.length); n >= min; n--) if (x.endsWith(k.slice(0, n))) return n * 2;
     return 0;
   }));
-  const out = files.map(() => ({ i: -1, dup: false })), used = new Set(), cand = [];
+  const num = [f => f.nums[0], f => f.nums[f.nums.length - 1]].find(get => {
+    const v = files.map(get);
+    return v.every(x => x >= 1 && x <= main) && new Set(v).size === v.length
+      && files.every((f, a) => fit(f, keys[v[a] - 1], PART) || !parts.some(q => q.some(k => fit(f, k, PART))));
+  });
+  if (num) return files.map(f => ({ i: num(f) - 1, how: fit(f, keys[num(f) - 1], PART) ? "" : "num" }));
+  const out = files.map(() => ({ i: -1, dup: false, p: 0 })), used = new Set(), cand = [];
   files.forEach((f, a) => keys.forEach((k, i) => { const p = fit(f, k, MIN); if (p) cand.push({ a, i, p }); }));
   cand.sort((x, y) => y.p - x.p || x.i - y.i || x.a - y.a);   // よく合うものから決める。同じなら一覧の上の文
   cand.forEach(c => {
-    if (out[c.a].i >= 0) return;
-    if (!used.has(c.i)) { out[c.a].i = c.i; out[c.a].p = c.p; used.add(c.i); } else if (c.p >= 1000) out[c.a].dup = true;
+    const o = out[c.a];
+    if (o.i >= 0 || o.dup) return;
+    if (!used.has(c.i)) { o.i = c.i; o.p = c.p; used.add(c.i); } else if (c.p % 2) o.dup = true;   // 2つ目。似たほかの文には回さない
   });
   let cur = -1, next = 0;
   files.forEach((f, a) => {
-    const o = out[a], k = cur >= 0 && parts[cur][next], p = k ? fit(f, k, 3) : 0;
-    if (p && (o.i < 0 || o.i >= main) && p >= (o.p || 0)) { if (o.i >= 0) used.delete(o.i); o.i = cur; o.part = true; o.dup = false; next++; return; }
+    const o = out[a], k = cur >= 0 && parts[cur][next], p = k ? fit(f, k, PART) : 0;
+    if (o.dup) return;                                     // 同じものの2つ目。つなぐと、2回読んでしまう
+    if (p && (o.i < 0 || o.i >= main) && p >= o.p) { if (o.i >= 0) used.delete(o.i); o.i = cur; o.sure = true; next++; return; }
     // 前半だけで、そのほかの文と同じになることがある（「…ひらきます。」と「…ひらきます。何度か…」）。次のファイルが続きなら、長いほう
     if (o.i >= main && files[a + 1]) {
-      const i = parts.findIndex((q, j) => j < main && q.length > 1 && !used.has(j) && fit(f, q[0], MIN) >= 1000 && fit(files[a + 1], q[1], 3));
-      if (i >= 0) { used.delete(o.i); used.add(i); o.i = i; }
+      const i = parts.findIndex((q, j) => j < main && q.length > 1 && !used.has(j) && fit(f, q[0], MIN) % 2 && fit(files[a + 1], q[1], PART));
+      if (i >= 0) { used.delete(o.i); used.add(i); o.i = i; o.sure = true; }
     }
     cur = o.i; next = 1;
   });
-  const whole = out.map((o, a) => a).filter(a => out[a].i >= 0 && out[a].i < main && !out[a].part);
-  const num = [f => f.nums[0], f => f.nums[f.nums.length - 1]].find(get => {
-    const v = files.map(get);
-    return v.every(x => x >= 1 && x <= main) && new Set(v).size === v.length && whole.every(a => v[a] === out[a].i + 1);
-  });
-  if (num) files.forEach((f, a) => { const i = num(f) - 1; if (out[a].i < 0 && !out[a].dup && !used.has(i)) { out[a].i = i; used.add(i); } });
-  return out.map(o => ({ i: o.i, dup: o.i < 0 && o.dup }));
+  const near = (o, a) => o.i >= 0 && !o.sure && cand.some(c => c.a === a && c.i !== o.i && c.p >> 1 === o.p >> 1 && !used.has(c.i));
+  return out.map((o, a) => ({ i: o.i, how: o.i < 0 && o.dup ? "dup" : near(o, a) ? "near" : "" }));
 };
 
 /* ── 端末の中の置き場 ──────────────────────────
@@ -201,6 +205,7 @@ const run = async (mode, fn) => {
   } finally { db.close(); }
 };
 const good = c => !!c && typeof c.k === "string" && !!c.k && c.pcm instanceof ArrayBuffer && c.pcm.byteLength > 1 && c.sr >= 8000 && c.sr <= 96000;
+const voiceOf = k => k[0] === SEP ? k.slice(1) : k.slice(0, Math.max(0, k.indexOf(SEP)));   // 鍵 → 声の id
 const named = c => !!c && typeof c.k === "string" && c.k[0] === SEP && typeof c.name === "string" && !!c.name && !c.del;
 const rows = async () => has() ? await run("readonly", s => s.getAll()) || [] : [];
 /** 置いてあるもの { clips: [{ k:鍵, v:声, s:文の鍵, t:文, sr, d:秒, pcm, src:'rec'|'file', name, at }], names: { 声: 名前 } } */
@@ -213,7 +218,8 @@ K.all = async () => (await K.load()).clips;
 /** 書き込む。how:
  *   "mine" … この端末で付けた・外した。前のものより必ず新しい時刻にする（時計がずれた端末で付けたものにも負けないように）
  *   "sync" … ほかの端末のもの。こちらのほうが新しければ書かない（送り受けの間に、この端末で付け直した・外したとき）
- *   なし   … そのまま入れる（取り込み）
+ *   "back" … バックアップから戻したもの。時刻もそのまま入れる。ただし、この端末で外してあったものは新しい時刻にする
+ *            （そのままだと、次の同期で、Drive に残る「外した」に負けて、戻した音声がまた消える）
  *  書いた数を返す。入らなければ、画面に出せる文を持つ例外 */
 const write = async (list, how) => {
   // 印が書けないと、次に開いたときに音声が見えない。初めてのときは先に書いて、書けることを確かめる
@@ -227,7 +233,7 @@ const write = async (list, how) => {
         q.onsuccess = () => {
           const old = (q.result && +q.result.at) || 0;
           if (how === "sync" && old >= c.at) return;
-          if (how === "mine") c.at = Math.max(Date.now(), old + 1);
+          if (how === "mine" || (how === "back" && old && q.result.del)) c.at = Math.max(Date.now(), old + 1);
           try { s.put(c); n++; } catch (e) { try { s.transaction.abort(); } catch (e2) {} }
         };
       });
@@ -240,14 +246,23 @@ const write = async (list, how) => {
 };
 /** 付ける（同じ文の前の音声は置き換わる） */
 K.put = list => write(list, "mine");
+const newVoice = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 5).padEnd(3, "0");   // 足した順に並ぶ
 /** 声に名前を付ける。v を省くと、新しい声を足す。声の id を返す */
 K.name = async (name, v) => {
-  if (v === undefined) v = Date.now().toString(36) + Math.random().toString(36).slice(2, 5).padEnd(3, "0");   // 足した順に並ぶ
+  if (v === undefined) v = newVoice();
   await write([{ k: K.nameKey(v), name: String(name).trim().slice(0, K.NAME_MAX) }], "mine");
   return v;
 };
 /** 外す（音声でも、声の名前でも） */
 K.del = keys => write(keys.map(k => ({ k, del: 1 })), "mine");
+/** その声の音声をすべて消す。keep でなければ、声の名前も。同期で届いている途中のものも、届いたら消す（dropped。K.sync） */
+K.drop = async (v, keep) => {
+  dropped[v] = Date.now();
+  if (!keep) dropped[K.nameKey(v)] = Date.now();
+  const ks = (await rows()).filter(c => c && c.k && !c.del && voiceOf(c.k) === v && !(keep && named(c))).map(c => c.k);
+  return ks.length ? K.del(ks) : 0;
+};
+const dropped = Object.create(null);   // このページで消した声（音声は声の id、名前は名前の鍵）→ いつ
 
 /* ── まとめて書き出す・取り込む ── */
 const toB64 = buf => { const u = new Uint8Array(buf); let s = ""; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode.apply(null, u.subarray(i, i + 32768)); return btoa(s); };
@@ -255,7 +270,7 @@ const fromB64 = b => { const s = atob(b), u = new Uint8Array(s.length); for (let
 K.dump = async () => (await rows()).filter(c => good(c) || named(c)).map(c => Object.assign(head(c), good(c) ? { b64: toB64(c.pcm) } : {}));
 /** 音のほかに、外へ出すもの。v は声（はじめの声なら付けない）。声の名前なら set が付く */
 const head = c => {
-  const i = c.k.indexOf(SEP), v = named(c) ? c.k.slice(1) : c.k.slice(0, Math.max(0, i));
+  const v = voiceOf(c.k);
   return Object.assign(named(c) ? { set: 1, name: c.name, at: c.at } : { t: c.t, sr: c.sr, src: c.src, name: c.name, at: c.at }, v ? { v } : {});
 };
 /** 外から来たもの（バックアップ・Drive）の形を確かめる。使えなければ null */
@@ -271,7 +286,8 @@ const clean = (x, pcm) => {
 K.restore = async list => {
   const ok = [];
   (Array.isArray(list) ? list : []).forEach(x => { try { const c = clean(x, x.set ? null : fromB64(x.b64)); if (c) ok.push(c); } catch (e) {} });
-  if (ok.length) await write(ok);
+  if (!has()) joined(true);                                 // 何も無い端末に戻した。もとの端末の続きなので、はじめての同期でも分けない
+  if (ok.length) await write(ok, "back");
   return ok.length;
 };
 
@@ -293,20 +309,42 @@ const pack = c => {
 const unpack = b => { const n = new DataView(b).getUint32(0, true); return clean(JSON.parse(new TextDecoder().decode(new Uint8Array(b, 4, n))), b.slice(4 + n)); };
 const sent = Object.create(null);   // このページで送ったばかりのもの。作った直後のファイルは、一覧にすぐ出ないことがある
 const broken = Object.create(null); // 読めなかったファイル（このページでは取り直さない）
-/** 3つずつ進める。電波・ログイン・空きの問題なら、そこでやめる（残りも同じことになる） */
+/** この端末で、音声を同期したことがあるか */
+const JOIN = "nk:voiceClipsJoined";
+const joined = set => { try { if (set) localStorage.setItem(JOIN, "1"); return !!localStorage.getItem(JOIN); } catch (e) { return true; } };
+/** はじめての同期。v63 までは端末ごとに別々の音声を持てたので、同じ文に違う音声が付いていることがある。そのまま混ぜると
+ *  片方が消えるので、この端末の「はじめの声」の音声を、別の声に移してから混ぜる。移したら、その声の id を返す */
+const apart = async best => {
+  if (joined()) return "";
+  const list = await rows(), own = list.filter(c => good(c) && voiceOf(c.k) === "");
+  let clash = false;
+  for (const c of own) { const r = best[await hash(c.k)]; if (r && (r.del ? r.at > c.at : r.at !== c.at)) clash = true; }
+  if (!clash) { joined(true); return ""; }
+  const v = newVoice(), key = K.nameKey(""), nm = list.find(c => c.k === key && named(c));
+  const name = { k: K.nameKey(v), name: (nm ? nm.name : "音声1").slice(0, K.NAME_MAX - 5) + "（2台目）", at: Date.now() };
+  await run("readwrite", s => { own.forEach(c => { s.delete(c.k); s.put(Object.assign({}, c, { k: v + SEP + c.k })); }); s.delete(key); s.put(name); });
+  mark(stamp()); joined(true);
+  return v;
+};
+const wait = ms => new Promise(ok => setTimeout(ok, ms));
+const crowded = e => !!e && (e.status === 429 || (e.status === 403 && /rateLimit/i.test(e.reason || "")));
+/** 3つずつ進める。混み合っていると言われたら、少し待ってやり直す。
+ *  電波・ログイン・空きの問題なら、そこでやめる（残りも同じことになる） */
 const each = async (list, fn) => {
   let i = 0, bad = null, stop = false;
   const go = async () => {
     while (i < list.length && !stop) {
-      try { await fn(list[i++]); }
+      const x = list[i++];
+      try { for (let t = 0; ; t++) { try { await fn(x); break; } catch (e) { if (!crowded(e) || t > 2 || stop) throw e; await wait(1000 * 2 ** t + Math.random() * 500); } } }
       catch (e) { const s = e && e.status; bad = bad || e; if (!s || s === 401 || s === 403 || s === 429 || s >= 500) stop = true; }
     }
   };
   await Promise.all([go(), go(), go()]);
   if (bad) throw bad;
 };
-/** そろえる。step(済んだ数, 全部の数) は進むたびに呼ぶ。返り値 { got:付いた音声の数, gone:外れた音声の数 } */
-K.sync = (tok, step) => {
+/** そろえる。step(済んだ数, 全部の数) は進むたびに呼ぶ。moved(声の id, 名前) は、この端末の音声を別の声に分けたときに呼ぶ。
+ *  返り値 { got:付いた音声の数, gone:外れた音声の数 } */
+K.sync = (tok, step, moved) => {
   const D = window.NKSync.drive, res = { got: 0, gone: 0 }, voice = k => k[0] !== SEP;
   return D.withLock("nk-voice", async () => {
     const files = (await D.list(tok, { q: "name contains '" + PRE + "' and trashed=false", space: "appDataFolder", fields: "id,name,appProperties" }))
@@ -321,6 +359,8 @@ K.sync = (tok, step) => {
       if (b) drop(b);
       best[f.h] = f;
     });
+    const t0 = Date.now(), v = await apart(best);
+    if (v && moved) moved(v);
     const mine = Object.create(null), pull = [], push = [];
     for (const c of await rows()) {
       if (!c || !c.k || !(c.del || good(c) || named(c))) continue;
@@ -334,17 +374,24 @@ K.sync = (tok, step) => {
     let n = 0;
     const next = () => { n++; if (step) step(n, all); };
     if (all && step) step(0, all);
-    await each(pull, async x => {
+    let full = null;
+    const pulled = each(pull, async x => {
       if (x.r.del) { const w = await write([{ k: x.k, at: x.r.at, del: 1 }], "sync"); if (voice(x.k)) res.gone += w; }
       else if (!broken[x.r.id]) {
         let b = null, c = null;
         try { b = await bufOf(await D.download(tok, x.r.id, "blob")); } catch (e) { if (e && e.status === 404) return; throw e; }   // ほかの端末が、いま付け直した
         try { c = unpack(b); } catch (e) {}
         if (!c || (await hash(c.k)) !== x.r.h) broken[x.r.id] = 1;
-        else { c.at = x.r.at; const w = await write([c], "sync"); if (voice(c.k)) res.got += w; }   // 足すのは待ったあと（3つ並べて進めるので）
+        else {
+          c.at = x.r.at;
+          const w = await write([c], "sync");
+          if (dropped[voice(c.k) ? voiceOf(c.k) : c.k] >= t0) await K.del([c.k]);   // 受けている間に、その声を消していた（前に消した声に、あとから届いたものは残す）
+          else if (voice(c.k)) res.got += w;               // 足すのは待ったあと（3つ並べて進めるので）
+        }
       }
       next();
     });
+    await pulled.catch(e => { if (!(e && e.nk)) throw e; full = e; });   // この端末の空きが足りないだけなら、こちらの変更は送る
     await each(push, async x => {
       const c = await run("readonly", s => s.get(x.k));    // 送る直前のもの（一覧を待つ間に付け直したかもしれない）
       if (!c || (c.del && (!x.r || x.r.del))) return;
@@ -355,6 +402,7 @@ K.sync = (tok, step) => {
       next();
     });
     await each(old, id => D.remove(tok, id).catch(() => {}));   // 消せなければ、次の同期でまた消す
+    if (full) throw full;
     return res;
   });
 };
