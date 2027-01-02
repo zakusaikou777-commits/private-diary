@@ -118,6 +118,62 @@ K.make = async (blob, opt) => {
   return { sr: a.sampleRate, d, pcm: pcm.buffer };
 };
 
+/** 分かれている音声を、少し間をあけて1つにつなぐ */
+K.join = cs => {
+  if (cs.length === 1) return cs[0];
+  const sr = cs[0].sr, gap = Math.round(sr * 0.4), n = cs.reduce((a, c) => a + (c.pcm.byteLength >> 1) + gap, -gap), out = new Int16Array(n);
+  if (n / sr > K.MAX_SEC + 0.5) throw err("つなげると" + Math.round(n / sr) + "秒になります（1つの文に付けられるのは" + K.MAX_SEC + "秒まで）");
+  let at = 0;
+  cs.forEach(c => { out.set(new Int16Array(c.pcm), at); at += (c.pcm.byteLength >> 1) + gap; });
+  return { sr, d: n / sr, pcm: out.buffer };
+};
+
+/* ── ファイル名から、どの文の音声かを当てる（v64。まとめて選ぶとき）──
+   音声を作るアプリの付ける名前は決まっていないので、次の順に見る。外れても、付ける前の一覧で直せる。
+   1. 名前に文が入っている。途中で切れた文（「右腕が、重…」）でもよい
+   2. 1つの文が「。」で分けて作られている（前のファイルの文の続き）→ 同じ文につなぐ
+   3. 番号（一覧の順）。文で分かったものと番号が食い違うときは、番号は使わない
+   names は名前の順に並べて渡す。texts は文（はじめの main 個が、番号の付く文）。
+   返り値は names と同じ並びの [{ i: 文の番号（分からなければ -1）, dup: 同じ文のファイルがほかにもある }] */
+K.match = (names, texts, main) => {
+  const MIN = 4, files = names.map(n => {
+    const b = String(n).normalize("NFKC").replace(/\.[^.]*$/, ""), s = b.replace(/(\s*\(\d+\)|\s*-\s*コピー)+$/, "");   // 2つ目に付く「 (1)」「 - コピー」は文ではない
+    return { ks: s.split(/[_|\-]/).concat(s).map(K.key), nums: (b.match(/\d+/g) || []).map(Number) };
+  });
+  const keys = texts.map(K.key), parts = texts.map(t => String(t).split("。").map(K.key).filter(Boolean));
+  /** 名前と文の合いぐあい。文がまるごと入っていれば 1000 以上、途中までなら合った字数、合わなければ 0 */
+  const fit = (f, k, min) => Math.max(...f.ks.map(x => {
+    if (k.length >= min && x.includes(k)) return 1000 + k.length;
+    for (let n = Math.min(k.length, x.length); n >= min; n--) if (x.endsWith(k.slice(0, n))) return n;
+    return 0;
+  }));
+  const out = files.map(() => ({ i: -1, dup: false })), used = new Set(), cand = [];
+  files.forEach((f, a) => keys.forEach((k, i) => { const p = fit(f, k, MIN); if (p) cand.push({ a, i, p }); }));
+  cand.sort((x, y) => y.p - x.p || x.i - y.i || x.a - y.a);   // よく合うものから決める。同じなら一覧の上の文
+  cand.forEach(c => {
+    if (out[c.a].i >= 0) return;
+    if (!used.has(c.i)) { out[c.a].i = c.i; out[c.a].p = c.p; used.add(c.i); } else if (c.p >= 1000) out[c.a].dup = true;
+  });
+  let cur = -1, next = 0;
+  files.forEach((f, a) => {
+    const o = out[a], k = cur >= 0 && parts[cur][next], p = k ? fit(f, k, 3) : 0;
+    if (p && (o.i < 0 || o.i >= main) && p >= (o.p || 0)) { if (o.i >= 0) used.delete(o.i); o.i = cur; o.part = true; o.dup = false; next++; return; }
+    // 前半だけで、そのほかの文と同じになることがある（「…ひらきます。」と「…ひらきます。何度か…」）。次のファイルが続きなら、長いほう
+    if (o.i >= main && files[a + 1]) {
+      const i = parts.findIndex((q, j) => j < main && q.length > 1 && !used.has(j) && fit(f, q[0], MIN) >= 1000 && fit(files[a + 1], q[1], 3));
+      if (i >= 0) { used.delete(o.i); used.add(i); o.i = i; }
+    }
+    cur = o.i; next = 1;
+  });
+  const whole = out.map((o, a) => a).filter(a => out[a].i >= 0 && out[a].i < main && !out[a].part);
+  const num = [f => f.nums[0], f => f.nums[f.nums.length - 1]].find(get => {
+    const v = files.map(get);
+    return v.every(x => x >= 1 && x <= main) && new Set(v).size === v.length && whole.every(a => v[a] === out[a].i + 1);
+  });
+  if (num) files.forEach((f, a) => { const i = num(f) - 1; if (out[a].i < 0 && !out[a].dup && !used.has(i)) { out[a].i = i; used.add(i); } });
+  return out.map(o => ({ i: o.i, dup: o.i < 0 && o.dup }));
+};
+
 /* ── 端末の中の置き場 ──────────────────────────
    MARK は「置き場がある」の印。変えるたびに書き換えるので、ほかのタブは storage の知らせで読み直せる。
    外したときは、消すかわりに「いつ外したか」だけを同じ鍵で残す（v64。{ k, at, del:1 }）。残さないと、

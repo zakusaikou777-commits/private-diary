@@ -182,6 +182,7 @@ header{margin-bottom:16px}
 .crow .cs.live{color:var(--warn)}
 #clipSum{margin:12px 0}
 #clipSets{margin:0 0 12px}
+#clipBulk .crow .cs{margin-bottom:6px}
 #clipTabs{margin:14px 0 8px}
 #clipSets .chip,#clipTabs .chip{min-height:38px;overflow-wrap:anywhere;text-align:left}
 .chip:disabled{opacity:.4;cursor:default}
@@ -392,12 +393,17 @@ header{margin-bottom:16px}
   <div class="cbtns"><button class="tiny" id="clipAdd" type="button">＋ 声を追加（キャラごとなど）</button><button class="tiny" id="clipName" type="button">名前を変える</button></div>
   <label class="opt"><input type="checkbox" id="clipUse"><span class="t"><span class="n">付けた音声を使う</span><span class="d">外すと、音声は残したまま、この端末ではすべて端末の声で読みます。</span></span></label>
   <p class="note" id="clipSum" role="status"></p>
+  <div id="clipBulkBox">
+    <button class="btn" id="clipBulkOpen" type="button">📁 音声ファイルをまとめて選ぶ</button>
+    <p class="note" style="margin:6px 0 14px">ファイル名に文か番号（「文の一覧をコピー」の順）が入っていれば、自動で振り分けます。付ける前に、一覧で確かめて直せます。</p>
+  </div>
   <div id="clipBody"></div>
-  <div class="erow">
+  <div class="erow" id="clipErow">
     <button class="btn" id="clipCopy" type="button">文の一覧をコピー</button>
     <button class="btn warn" id="clipClear" type="button">音声をすべて外す</button>
   </div>
   <input type="file" id="clipFile" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.webm,.flac" style="display:none" aria-hidden="true" tabindex="-1">
+  <input type="file" id="clipFiles" multiple accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.webm,.flac" style="display:none" aria-hidden="true" tabindex="-1">
 </div></div>
 
 <div id="editor"><div class="in">
@@ -3182,6 +3188,8 @@ function clipPaint(){
   var fk=fr&&fr.k, fa=fr&&ae.getAttribute("data-act"), d0=$("clipExtra"), open=!!(d0&&d0.open);
   var l=clipList(), h="", rows=clipMainRows(l), on=rows.filter(function(r){ return clipMap[r.k]; }).length, size=0;
   Object.keys(clipMap).forEach(function(k){ size+=clipMap[k].pcm.byteLength; });
+  $("clipBulkBox").style.display=$("clipErow").style.display=clipBulk?"none":"";
+  $("clipBulkOpen").disabled=!!clipRec||!!clipBusy;
   clipRows=[];
   var box=function(name,lk,rs){ return '<div class="estep"><div class="sh"><span class="sn">'+esc(name)+'</span>'+(lk?'<span class="lk">'+lk+'</span>':'')+'</div>'+rs.map(function(r){ return clipRowHtml(r,l.n[r.k]); }).join("")+'</div>'; };
   l.main.forEach(function(g){ if(g.rows.length)h+=box(g.name,g.off?"いまは使わない段階":"",g.rows); });
@@ -3191,11 +3199,12 @@ function clipPaint(){
     h+='<details class="vhelp" id="clipExtra"'+(open?' open':'')+'><summary>そのほかの文（姿勢の案内・みじかく・試聴・知らせ）　'+l.extra.length+'文のうち'+eo+'文</summary>'
       +l.extra.map(function(r){ return clipRowHtml(r,0); }).join("")+'</details>';
   }
-  $("clipBody").innerHTML=h;
+  if(!clipBulk)$("clipBody").innerHTML=h;
+  else { if(!$("clipBulk"))$("clipBody").innerHTML=clipBulkHtml(); clipBulkNote(); }   // 選んでいる途中の欄は作り直さない
   $("clipSum").textContent=rows.length+"文のうち"+on+"文に、音声が付いています"+(size?"（あわせて"+fmtMB(size)+"）":"")+"。"
     +(clipRecOK()?"":"この端末では録音できないため、音声ファイルを選んでください。");
   $("clipUse").checked=C.clips!==false;
-  var busy=!!clipRec||!!clipBusy, many=clipSets.length>1;
+  var busy=!!clipRec||!!clipBusy||!!clipBulk, many=clipSets.length>1;
   clipChips("clipTabs",clipSets,clipSetNow(),busy);
   $("clipAdd").disabled=$("clipName").disabled=busy;
   $("clipClear").textContent=many?"「"+clipSetName(clipSetNow())+"」を消す":"音声をすべて外す";
@@ -3204,7 +3213,7 @@ function clipPaint(){
   $("clipClear").style.display=size||many?"":"none";
   $("clipClear").disabled=busy;
   clipTick();
-  if(fk){
+  if(fk&&!clipBulk){
     var same=Array.prototype.filter.call($("clipBody").querySelectorAll("button"),function(x){ return !x.disabled&&clipRows[+x.getAttribute("data-i")].k===fk; });
     var to=same.filter(function(x){ return x.getAttribute("data-act")===fa; })[0]||same[0];
     if(to)to.focus({preventScroll:true});
@@ -3239,15 +3248,71 @@ function clipListen(r){
   if(!speak(r.s,0,function(){ if(clipListenK===r.k)clipListenEnd(); },false,"clip"))clipListenK="";
   clipPaint();
 }
+/* ── まとめて選ぶ（v64）── ファイル名から文を当て（NKClips.match）、一覧で確かめてもらってから付ける */
+var clipBulk=null;        // {v:付ける声, files:[{f:ファイル, k:文の鍵（""なら付けない）, no:当てられなかった, dup}], rows:文, run:付けている最中, n:済んだ文, all}
+function clipBulkStart(list){
+  var l=clipList(), main=clipMainRows(l), rows=main.concat(l.extra);
+  var fs=Array.prototype.slice.call(list).sort(function(a,b){ return a.name.localeCompare(b.name,"ja",{numeric:true}); });
+  if(fs.length>100){ toast("一度に選べるのは100個までです。",5000); return; }
+  var m=NKC.match(fs.map(function(f){ return f.name; }),rows.map(function(r){ return r.t; }),main.length);
+  clipBulk={v:clipSetNow(),rows:rows,main:main.length,run:false,n:0,all:0,
+    files:fs.map(function(f,i){ var r=rows[m[i].i]; return {f:f,k:r?r.k:"",no:!r,dup:m[i].dup}; })};
+  clipPaint(); $("clipBulk").scrollIntoView({block:"start"});
+}
+function clipBulkHtml(){
+  var b=clipBulk, op=function(rs){ return rs.map(function(r){ return '<option value="'+esc(r.k)+'">'+esc(r.t)+'</option>'; }).join(""); };
+  var opts='<option value="">（付けない）</option><optgroup label="誘導文">'+op(b.rows.slice(0,b.main))+'</optgroup><optgroup label="そのほかの文">'+op(b.rows.slice(b.main))+'</optgroup>';
+  var box=function(name,no){
+    var h=b.files.map(function(x,i){
+      if(x.no!==no)return "";
+      var o=opts.replace('value="'+esc(x.k)+'"',function(m){ return m+' selected'; });   // 文に $ があっても崩れないよう、関数で渡す
+      return '<div class="crow"><div class="cs'+(no?' live':'')+'">'+esc(x.f.name)+(x.dup?'　（同じ文のファイルが、ほかにもあります）':'')+'</div><select class="vsel" data-b="'+i+'" aria-label="'+esc(x.f.name+"を付ける文")+'">'+o+'</select></div>';
+    }).join("");
+    return h?'<div class="estep"><div class="sh"><span class="sn">'+name+'</span></div>'+h+'</div>':"";
+  };
+  return '<div id="clipBulk"><p class="note" id="bulkSum" role="status"></p>'+box("どの文か分からなかったファイル",true)+box("振り分けたファイル",false)
+    +'<div class="erow"><button class="btn" id="bulkGo" type="button"></button><button class="btn" id="bulkNo" type="button">やめる</button></div></div>';
+}
+/* 文ごとに、付けるファイルをまとめる（名前の順） */
+function clipBulkPlan(){
+  var at=Object.create(null), out=[];
+  clipBulk.files.forEach(function(x){ if(!x.k)return; if(!at[x.k]){ at[x.k]={r:clipBulk.rows.filter(function(r){ return r.k===x.k; })[0],fs:[]}; out.push(at[x.k]); } at[x.k].fs.push(x.f); });
+  return out;
+}
+function clipBulkNote(){
+  var b=clipBulk, p=clipBulkPlan(), re=p.filter(function(x){ return clipMap[x.r.k]; }).length, jo=p.filter(function(x){ return x.fs.length>1; }).length, un=b.files.filter(function(x){ return !x.k; }).length;
+  $("bulkSum").textContent=b.run?"付けています…（"+b.n+" / "+b.all+"文）"
+    :"「"+clipSetName(b.v)+"」の"+p.length+"文に付けます。"+(un?un+"個は付けません。":"")+(re?"いま付いている"+re+"文の音声は置き換わります。":"")
+      +(jo?jo+"文は、2つ以上のファイルを名前の順につなげます。":"");
+  $("bulkGo").textContent=p.length+"文に付ける"; $("bulkGo").disabled=b.run||!p.length;
+  $("bulkNo").textContent=b.run?"ここで止める":"やめる";
+  Array.prototype.forEach.call(document.querySelectorAll("#clipBulk select"),function(e){ e.disabled=b.run; });
+}
+function clipBulkGo(){
+  var b=clipBulk, p=clipBulkPlan(), bad=[], ok=0;
+  b.run=true; b.all=p.length; clipBulkNote();
+  var one=function(x){                                      // 1文ずつ。途中で止めても、そこまでに付けた分は残る
+    return x.fs.reduce(function(q,f){ return q.then(function(a){ return NKC.make(f).then(function(c){ return a.concat(c); },function(e){ if(e&&e.nk)e.file=f.name; throw e; }); }); },Promise.resolve([]))
+      .then(function(a){ return clipPut({v:b.v,t:x.r.t,k:x.r.k},NKC.join(a),"file",x.fs[0].name); })
+      .then(function(){ ok++; },function(e){ bad.push((e&&e.file||x.fs[0].name)+"： "+(e&&e.nk?e.message:"読み込めませんでした")); });
+  };
+  p.reduce(function(q,x){ return q.then(function(){ if(b.stop)return; return one(x).then(function(){ b.n++; if(clipsOpen()&&clipBulk===b)clipBulkNote(); }); }); },Promise.resolve()).then(function(){
+    clipBulk=null; if(ok)clipTouch(); clipChanged();
+    toast((b.stop?"途中で止めました。":"")+ok+"文に音声を付けました。"+(bad.length?bad.length+"文は付けられませんでした（"+bad.slice(0,3).join("／")+(bad.length>3?"／ほか"+(bad.length-3)+"件":"")+"）。":""),bad.length?15000:5000);
+    if(clipsOpen())$("clipTabs").scrollIntoView({block:"start"});
+  });
+}
+function clipBulkEnd(){ if(!clipBulk)return; if(clipBulk.run)clipBulk.stop=true; else { clipBulk=null; clipPaint(); } }
+/* 音声 c を、行 r（v:声 t:文 k:文の鍵）のものとして置く */
+function clipPut(r,c,src,name){
+  c.k=NKC.id(r.v,r.t); c.t=r.t; c.src=src; c.name=name||"";
+  return NKC.put([c]).then(function(){ c.v=r.v; c.s=r.k; clipAll=clipAll.filter(function(x){ return x.k!==c.k; }).concat(c); clipArrange(); });
+}
 /* 録音・ファイルを、文に付ける */
 function clipSave(r,blob,src,name){
   clipBusy=r.k; clipPaint();
   return NKC.make(blob,{rec:src==="rec"}).then(function(c){
-    c.k=NKC.id(r.v,r.t); c.t=r.t; c.src=src; c.name=name||"";
-    return NKC.put([c]).then(function(){
-      c.v=r.v; c.s=r.k;
-      clipAll=clipAll.filter(function(x){ return x.k!==c.k; }).concat(c); clipArrange(); clipTouch(); return true;
-    });
+    return clipPut(r,c,src,name).then(function(){ clipTouch(); return true; });
   }).catch(function(e){ toast(e&&e.nk?e.message+"。":"音声を付けられませんでした。もう一度お試しください。",7000); return false; }).then(function(ok){
     clipBusy=""; clipChanged();
     if(ok){ toast("音声を付けました。",3000); if(clipsOpen()&&!clipRec&&!pageHidden())clipListen(r); }   // そのまま流して、確かめてもらう
@@ -3361,7 +3426,7 @@ function clipsInit(){
   $("clipOpen").addEventListener("click",show);
   $("edClips").addEventListener("click",function(){ edSave(); show(); });
   $("clipClose").addEventListener("click",function(){
-    clipRecStop(false); stopSpeech(); clipListenK=""; audioRole(false);
+    clipRecStop(false); clipBulkEnd(); stopSpeech(); clipListenK=""; audioRole(false);
     $("clips").style.display="none";
     ($(edIsOpen()?"edClips":"clipOpen")).focus({preventScroll:true});
   });
@@ -3371,6 +3436,14 @@ function clipsInit(){
     var b=e.target.closest("button"); if(!b)return;
     stopSpeech(); clipListenK=""; audioRole(false); clipChoose(clipSets[+b.getAttribute("data-i")].v);
   });
+  $("clipBulkOpen").addEventListener("click",function(){ stopSpeech(); clipListenK=""; clipPaint(); $("clipFiles").click(); });
+  $("clipFiles").addEventListener("change",function(e){
+    var l=e.target.files;
+    if(l&&l.length&&!clipRec&&!clipBusy&&!clipBulk)clipBulkStart(l);
+    e.target.value="";
+  });
+  $("clipBody").addEventListener("change",function(e){ var i=e.target.getAttribute("data-b"); if(i!==null&&clipBulk&&!clipBulk.run){ clipBulk.files[+i].k=e.target.value; clipBulkNote(); } });
+  $("clipBody").addEventListener("click",function(e){ if(e.target.id==="bulkGo")clipBulkGo(); else if(e.target.id==="bulkNo")clipBulkEnd(); });
   $("clipAdd").addEventListener("click",clipSetNew);
   $("clipName").addEventListener("click",clipSetRename);
   $("clipUse").addEventListener("change",function(e){ C.clips=e.target.checked; saveCfg(); renderPlan(); });

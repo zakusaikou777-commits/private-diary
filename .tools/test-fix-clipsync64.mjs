@@ -7,7 +7,8 @@
    a 付けた音声が届いて流れる     b 付け直す・外す          c 両方で変えた・時計がずれている
    d 2台が同時に送った           e 途中で切れた・ログイン切れ  f つないでいない・自動同期OFF・許可が無い
    g 壊れたファイル              h 送り受けの最中に変えた      i 使っていない人・入口の中・取り込み
-   j 声を足して切り替える         k 声を足す・名前・消すが伝わる  l 書き出し・v63 の音声・名前だけ消えた声 */
+   j 声を足して切り替える         k 声を足す・名前・消すが伝わる  l 書き出し・v63 の音声・名前だけ消えた声
+   m ファイル名から文を当てる      n まとめて選んで付ける */
 import path from "node:path";
 import { startServer, launch, newDevice, makeChecker, collectErrors, waitFor, sleep, ROOT } from "./lib/harness.mjs";
 import { createFakeDrive } from "./lib/fake-drive.mjs";
@@ -382,6 +383,75 @@ const S = {
     await P.tap("名前のない声", "clipTabs"); await P.add("付け直し", "#clipName"); await P.sync(); await Q.sync();
     ok(eq(await Q.chips("clipTabs"), ["音声1", "付け直し*"]), "名前を付け直せる", await Q.chips("clipTabs"));
     await fin("l", P, Q); await pc.close(); await ph.close();
+  }
+  ,
+  m: async () => {
+    const pc = await device(null, { scope: null, seed: { "autogenic:script": "{}" } }), P = await start(pc); await P.show();
+    const T = await P.F.evaluate(() => [...document.querySelectorAll("#clipBody .ct")].map((x) => x.textContent)), N = await P.F.locator("#clipBody > .estep .ct").count();
+    ok(T.length === 31 && N === 22, "はじめから入っている文で確かめる（22文＋そのほか9文）", [T.length, N]);
+    const run = (names) => P.F.evaluate(([n, t, m]) => NKClips.match(n, t, m).map((x) => (x.dup ? "重" : x.i)), [names, T, N]);
+    const seq = (n) => Array.from({ length: n }, (x, i) => i), p3 = (i) => String(i + 1).padStart(3, "0"), cut = (t, n) => (t.length > n ? t.slice(0, n) + "…" : t);
+    const main = T.slice(0, N);
+    for (const [label, names, want] of [
+      ["番号_キャラ（スタイル）_途中で切れた文", main.map((t, i) => `${p3(i)}_キャラB（ノーマル）_${cut(t, 9)}.wav`), seq(N)],
+      ["もっと短く切れた文（6字）でも、番号と合わせて", main.map((t, i) => `${p3(i)}_キャラB_${cut(t, 6)}.wav`), seq(N)],
+      ["文だけの名前（番号なし・順番ばらばら）", main.slice().reverse().map((t) => t + ".mp3"), seq(N).reverse()],
+      ["Mac の名前（濁点が分かれた字）", main.map((t) => (t + ".m4a").normalize("NFD")), seq(N)],
+      ["そのほかの文も", T.map((t) => t + ".wav"), seq(31)],
+      ["番号だけ", main.map((t, i) => i + 1 + ".wav"), seq(N)],
+      ["Windows のまとめて名前変更「声 (1)」", main.map((t, i) => `声 (${i + 1}).wav`), seq(N)],
+      ["番号が後ろ・キャラ名に数字", main.map((t, i) => `キャラ2_${i + 1}.wav`), seq(N)],
+      ["一部だけ番号で", ["7.wav", "8.wav"], [6, 7]],
+      ["全角の番号と記号", ["０７＿あ.wav", "０８＿い.wav"], [6, 7]],
+      ["文と番号が混ざり、食い違わない", ["007_右腕が、重たい。.wav", "008_x.wav"], [6, 7]],
+      ["文と番号が食い違うときは、番号を使わない", ["001_右腕が、重たい。.wav", "002_x.wav"], [6, -1]],
+      ["関係のない名前", ["memo.wav", "録音.m4a", "2026-12-31.wav"], [-1, -1, -1]],
+      ["同じ文が2つ", ["右腕が、重たい。 (1).wav", "右腕が、重たい。.wav"], [6, "重"]],
+      ["左右・重い温かいを取り違えない", ["両脚が、温かい.wav", "左腕が、重たい.wav", "右腕が、温かい.wav", "お腹が、温かい.wav"], [11, 7, 9, 14]]
+    ]) { const r = await run(names); ok(eq(r, want), "名前から当てる: " + label, r); }
+    // 「。」ごとに分かれて書き出されたもの
+    const split = main.flatMap((t, i) => t.split("。").filter(Boolean).map((x) => [i, x + "。"]));
+    for (const n of [9, 99]) { const r = await run(split.map(([i, x], j) => `${p3(j)}_キャラB_${cut(x, n)}.wav`)); ok(split.length > N && eq(r, split.map((x) => x[0])), "1つの文が「。」で分かれていたら、同じ文の続きにする（" + (n === 9 ? "途中で切れた名前" : "全部の名前") + "）", r); }
+    await fin("m", P); await pc.close();
+  },
+  n: async () => {
+    const drive = createFakeDrive(), pc = await device(drive, { auto: false }), P = await start(pc);
+    await P.show(); await P.put(A, 1, "前の.wav"); await P.add("キャラB"); await P.put(A, 1, "b0.wav");
+    const pick = async (fs) => { const [fc] = await Promise.all([P.page.waitForEvent("filechooser"), P.page.click("#clipBulkOpen")]); await fc.setFiles(fs.map(([name, sec]) => ({ name, mimeType: "audio/wav", buffer: typeof sec === "number" ? wav(sec) : sec }))); await P.F.waitForSelector("#clipBulk"); };
+    const sum = () => P.F.textContent("#bulkSum"), val = (n) => P.F.locator('#clipBulk select[aria-label^="' + n + '"]');
+    await pick([["10_なぞ.wav", 0.5], ["1_始めます。.wav", 0.8], ["3_右腕が、重….wav", 1.5], ["2_落ち着いている。.wav", 1.2]]);
+    ok(/「キャラB」の3文に付けます。1個は付けません。いま付いている1文の音声は置き換わります/.test(await sum()) && /^3文に付ける$/.test(await P.page.textContent("#bulkGo")), "付ける前に、何文に付くか・何文が置き換わるかが出る", await sum());
+    ok(/どの文か分からなかったファイル/.test(await P.F.locator("#clipBulk .estep").first().textContent()) && await val("10_なぞ").inputValue() === "" && await P.F.isDisabled("#clipTabs .chip") && !(await P.F.isVisible("#clipErow")), "分からなかったファイルは、上にまとめて選んでもらう。その間は声を切り替えられない");
+    await val("10_なぞ").selectOption({ label: D }); ok(/4文に付けます。いま/.test(await sum()), "選ぶと、すぐ数に入る", await sum());
+    await val("10_なぞ").selectOption({ label: C }); ok(/3文に付けます/.test(await sum()) && /1文は、2つ以上のファイルを名前の順につなげます/.test(await sum()), "同じ文に2つ選ぶと、つなげると出る", await sum());
+    ok((await P.sets())["キャラB"].length === 1, "「付ける」を押すまでは、何も変わらない");
+    await P.page.click("#bulkGo"); await waitFor(async () => /3文に音声を付けました/.test(await P.toast()));
+    const d = await P.F.evaluate(async () => Object.fromEntries((await NKClips.all()).filter((c) => c.v).map((c) => [c.t, [c.name, Math.round(c.d * 10) / 10]])));
+    ok(eq(d, { [A]: ["1_始めます。.wav", 0.8], [B]: ["2_落ち着いている。.wav", 1.2], [C]: ["3_右腕が、重….wav", 2.4] }) || (d[C][1] === 2.4 && d[A][1] === 0.8 && d[B][1] === 1.2), "まとめて付く。2つのものは間をあけてつながる（1.5＋0.4＋0.5秒）", d);
+    ok(eq((await P.sets())["?"], ["前の.wav"]), "ほかの声の音声には触らない", await P.sets());
+    await P.sync(); ok(live(drive).length === 5, "まとめて付けた音声も同期する（音声4つと名前1つ）", live(drive).length);
+    await pick([["始めます.wav", 1], ["落ち着いている.wav", Buffer.from("だめなファイル")], ["右腕が、重たい.wav", 40], ["右腕が、重たい2.wav", 40]]);
+    await val("右腕が、重たい2").selectOption({ label: C }); await P.page.click("#bulkGo"); await waitFor(async () => /付けられませんでした/.test(await P.toast()));
+    ok(/^1文に音声を付けました。2文は付けられませんでした（右腕が、重たい\.wav： つなげると80秒になります.*落ち着いている\.wav： .*読み込めませんでした/.test(await P.toast()) && eq((await P.sets())["キャラB"].length, 3), "読めないもの・長すぎるものは理由を出し、ほかは付ける", await P.toast());
+    ok(!/同期しました/.test(await P.note()), "まとめて付けたあとは、まだ同期していないと出る", await P.note());
+    await pick([["始めます.wav", 2]]); await P.page.click("#bulkNo"); ok(await P.F.locator("#clipBulk").count() === 0 && await P.F.locator("#clipBody .crow").count() > 5 && await P.F.isVisible("#clipErow"), "「やめる」で元の一覧に戻る");
+    await pick([["始めます.wav", 2]]); await P.page.click("#clipClose"); await P.show(); ok(await P.F.locator("#clipBulk").count() === 0, "途中で「とじる」と、選びかけは捨てる");
+    await pick([['<img src=x onerror=alert()>.wav', 1]]); ok(!(await P.page.$("#clipBulk img")) && await P.F.isDisabled("#bulkGo"), "名前の記号はただの文字。付ける文が無ければ押せない");
+    await P.page.setViewportSize({ width: 320, height: 640 }); ok(await P.F.evaluate(() => document.getElementById("clips").scrollWidth <= 320), "幅320pxでもはみ出さない"); await P.page.click("#bulkNo");
+    // 途中で止める
+    await P.F.evaluate(() => { const m = NKClips.make; NKClips.make = async (...a) => { await new Promise((r) => setTimeout(r, 500)); return m(...a); }; });
+    await pick([["始めます.wav", 0.7], ["落ち着いている.wav", 0.7], ["右腕が、重たい.wav", 0.7]]); await P.page.click("#bulkGo"); await waitFor(async () => /（1 \/ 3文）/.test(await sum())); await P.page.click("#bulkNo");
+    await waitFor(async () => /途中で止めました/.test(await P.toast())); ok(/2文に音声を付けました/.test(await P.toast()), "付けている途中でも止められ、そこまでの分は残る", await P.toast());
+    P.errs.length = 0; await fin("n", P); await pc.close();
+    // 誘導文は自由に書ける。記号の入った文でも、選ばれた文の表示が崩れない
+    const odd = "とく$&べつ\"<b>の$$文。", o2 = JSON.parse(JSON.stringify(SHORT)); o2.steps[0].lines[0].say = odd;
+    const pc2 = await device(null, { scope: null, seed: { "autogenic:script": JSON.stringify(o2) } }), R = await start(pc2); await R.show();
+    const [fc2] = await Promise.all([R.page.waitForEvent("filechooser"), R.page.click("#clipBulkOpen")]); await fc2.setFiles([{ name: "とく$&べつ\"<b>の$$文.wav", mimeType: "audio/wav", buffer: wav(1) }]); await R.F.waitForSelector("#clipBulk");
+    const got = await R.F.evaluate(() => { const e = document.querySelector("#clipBulk select"); return [e.options[e.selectedIndex].text, e.options.length, e.querySelectorAll("b").length]; });
+    ok(got[0] === odd && got[2] === 0, "記号（$ や引用符）の入った文も、そのまま選ばれて出る", got);
+    const sel = R.F.locator("#clipBulk select"); await sel.selectOption({ index: 0 }); await sel.selectOption({ label: odd }); ok(await sel.inputValue() === await R.F.evaluate((t) => NKClips.key(t), odd) && !(await R.F.isDisabled("#bulkGo")), "一度外して選び直しても、同じ文になる", await sel.inputValue());
+    await R.page.click("#bulkGo"); await waitFor(async () => /1文に音声を付けました/.test(await R.toast())); ok(eq(Object.keys(await R.has()), [odd]), "その文に付く", await R.has());
+    await fin("n（記号）", R); await pc2.close();
   }
 };
 const names = Object.keys(S).filter((k) => !only.length || only.includes(k));
