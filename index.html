@@ -11,6 +11,7 @@
 <!-- 「今すぐ全部同期」のログインは入口でまとめて1回だけ行う（sync.js の NKSync.drive） -->
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 <script src="sync.js"></script>
+<script src="voice-clips.js"></script>
 <script>if('serviceWorker' in navigator){ try{ navigator.serviceWorker.register('sw.js'); }catch(e){} }</script>
 <style>
 *{box-sizing:border-box}
@@ -199,6 +200,7 @@ body.nk-dark .knnew{opacity:.12}
 <li>練習中に腕のピクつきや涙などが出ることがあります。多くは問題ありませんが、<b>強く不快なときは中止してください。</b></li>
 <li>読み上げの声は、くつろぎの「声」の欄で選べます（何も選ばなければ、自然な女性の声を自動で選びます）。声の種類は暗室と共通、高さ・速さはくつろぎだけの設定です。背景音は「音」タブの就寝用の音を使えます。</li>
 <li><b>誘導文はあとから自分で書き換えられます。</b>くつろぎの「誘導文の編集」から、読み上げる文・沈黙の秒数を変えたり、自分の段階（例：肩の力）を足したりできます。編集内容は端末に保存されるので、<b>アプリのファイルを新しくしても消えません。</b>PC・スマホでも同期されます。ただし<b>消去動作だけは消せません</b>（空にすると練習後にぼんやりしたまま終わってしまうためです）。</li>
+<li><b>読み上げを、自分で用意した音声に差し替えられます。</b>「声」の欄の「🎙 自分で用意した音声を使う」から、文ごとに録音するか、音声ファイル（mp3・m4a・wav など。1つの文につき60秒まで）を選びます。付けていない文は、これまでどおり端末の声で読みます。音声はこの端末の中だけに保存され、同期では送りません。ほかの端末へは、上部の ☁ の<b>まとめて書き出す</b>で移せます。</li>
 </ul>
 
 <h4>音（BGM）</h4>
@@ -1310,8 +1312,11 @@ body.nk-dark .knnew{opacity:.12}
         try{ bgmTracks.push({id:br.id, name:br.name, type:br.type, dataUrl:await blobToDataURL(br.blob)}); }catch(e){}
       }
     }catch(e){}
+    // くつろぎの文に付けた音声（v63）。同期では送らないので、ほかの端末へ移す手だてはここだけ
+    var voiceClips=[];
+    try{ if(window.NKClips) voiceClips=await NKClips.dump(); }catch(e){}
     // v3: diaryDeleted / tasksGtDel を足した（v2 のファイルも取り込める）
-    return { app:KN_BACKUP_APP, v:3, exportedAt:new Date().toISOString(), diaryImages:diaryImages, bgmTracks:bgmTracks, diary:diary, diaryLastBackup:diaryLast, diaryDeleted:diaryDeleted, kininari:{ data:kdata, files:files }, anshitsu:anshitsu, anshitsuCleared:anshitsuCleared, bgm:bgm, gdCid:gdCid, autogenic:autogenic, autogenicCfg:autogenicCfg, autogenicCleared:autogenicCleared, tasks:tasks, tasksGtDel:tasksGtDel, kininariDel:kininariDel, autogenicScript:autogenicScript };
+    return { app:KN_BACKUP_APP, v:3, exportedAt:new Date().toISOString(), diaryImages:diaryImages, bgmTracks:bgmTracks, voiceClips:voiceClips, diary:diary, diaryLastBackup:diaryLast, diaryDeleted:diaryDeleted, kininari:{ data:kdata, files:files }, anshitsu:anshitsu, anshitsuCleared:anshitsuCleared, bgm:bgm, gdCid:gdCid, autogenic:autogenic, autogenicCfg:autogenicCfg, autogenicCleared:autogenicCleared, tasks:tasks, tasksGtDel:tasksGtDel, kininariDel:kininariDel, autogenicScript:autogenicScript };
   }
   var KN_BACKUP_APP='nikki-kininari';   // 「まとめて書き出す」のファイルの目印（取り込むときに確かめる）
   /* 暗室の記録の形を確かめる（暗室側の cleanRec と同じ基準）。壊れた1件が混ざると、
@@ -1478,6 +1483,9 @@ body.nk-dark .knnew{opacity:.12}
                  await knBgmPut(bdb2,{id:bt.id, blob:bb, type:bt.type||bb.type, name:bt.name||'音源', size:bb.size}); }catch(e){}
           }
         }catch(e){}
+      }
+      if(window.NKClips && Array.isArray(obj.voiceClips) && obj.voiceClips.length){
+        try{ await NKClips.restore(obj.voiceClips); }catch(e){}
       }
       if(obj.kininari){
         if(kdataStr!==null) localStorage.setItem('kininari:data:v2', knUnsync(kdataStr));
