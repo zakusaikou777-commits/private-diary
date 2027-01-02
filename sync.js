@@ -15,6 +15,7 @@
        * 失敗を握りつぶさず、必ず画面に出す
    - 端末ごとの設定（音量・夜間モード・表示状態）は同期対象に含めない。
      各アプリが getLocal() で「同期したいものだけ」を返す。
+   - 大きいもの（くつろぎの音声）は、このファイルに入れず、cfg.extra で別のファイルとして送る（v64）。
    ============================================================ */
 (function (global) {
   "use strict";
@@ -289,10 +290,10 @@
     var e = new Error(status + " " + (status === 401 ? "認証の期限切れ" : "Driveへの通信に失敗") + (reason ? "（" + reason + "）" : ""));
     e.status = status;
     e.reason = reason;
-    // 期限切れ・権限不足のトークンは捨てて、次は取り直す（混雑による 403 は捨てない）
+    // 期限切れ・権限不足のトークンは捨てて、次は取り直す（混雑・ドライブの容量不足による 403 は捨てない）
     // keep403 … Drive 以外（日記帳が自動で読むカレンダー）の権限不足では捨てない。捨てると、カレンダーを使える設定に
     // していない人の Drive の同期まで、読むたびにログインが切れてしまう（v60）
-    if (status === 401 || (status === 403 && !keep403 && !/rateLimit/i.test(reason))) tokenClear(tok);
+    if (status === 401 || (status === 403 && !keep403 && !/rateLimit|storageQuota/i.test(reason))) tokenClear(tok);
     return e;
   }
   function retryable(e) {
@@ -500,9 +501,12 @@
 
   function errMsg(e) {
     var m = String((e && e.message) || e);
+    if (e && e.nk) return m + "。";   // そのまま画面に出してよい文（voice-clips.js など）
     if (/REMOTE_CORRUPT/.test(m)) return "Googleドライブの同期ファイル（" + FILE_NAME + "）が読めないため、上書きせずに止めました。ドライブでこのファイルを確認してください。";
     if (/NOCID/.test(m)) return "先に「気になり帳」の同期設定（クライアントID）を済ませてください。";
     if (/401/.test(m)) return "Googleログインの期限が切れました。もう一度つないでください。";
+    if (/storageQuota/i.test(m)) return "Googleドライブの空き容量が足りないため、送れませんでした。空きを作ってから、もう一度お試しください。";
+    if (/429/.test(m) || /rateLimit/i.test(m + ((e && e.reason) || ""))) return "Googleドライブが混み合っています。しばらくしてから、もう一度お試しください。";
     if (/403/.test(m)) return "Driveの権限が不足しています。設定を確認してください。";
     if (/通信がタイムアウト/.test(m)) return "通信がタイムアウトしました。電波の良いところでもう一度お試しください。";
     if (/読み込みが未完了|キャンセル|タイムアウト|ポップアップ/.test(m)) return "自動でつなげませんでした。同期ボタンから手動でお試しください。";
@@ -567,6 +571,8 @@
 
   function create(cfg) {
     // cfg: {app, label, getLocal, setLocal, merge, syncKey}
+    //   extra(tok) … 同期ファイルのほかに送り受けするもの（v64。くつろぎの音声）。同期ファイルが済んだあと、
+    //   排他の外で呼ぶ（大きいものを送る間、ほかのアプリの同期を待たせない）。終わるまで「同期しています」のまま
     var SYNC_KEY = "shared:nksync:sync:" + cfg.app;   // 最終同期時刻(ISO)
     var AUTO_KEY = "shared:nksync:auto";              // 自動同期のON/OFF（共通）
     var lazyT = null, urgT = null, busy = false, again = false, inflight = null;
@@ -768,7 +774,9 @@
       var also = "";
       if (interactive && cfg.askScope) { try { also = cfg.askScope() || ""; } catch (e) {} }   // ログイン画面を出すときに、いっしょに頼む権限（v55）
       var p = getToken({ scope: SYNC_SCOPE, interactive: !!interactive, also: also })
-        .then(function (tok) { return withFileLock(function () { return syncLocked(tok); }); })
+        .then(function (tok) {
+          return withFileLock(function () { return syncLocked(tok); }).then(function () { return cfg.extra ? cfg.extra(tok) : null; });
+        })
         .then(function () { busy = false; inflight = null; setStatus("ok"); rerun(); })
         .catch(function (e) { busy = false; inflight = null; setStatus("error", errMsg(e)); rerun(); throw e; });
       inflight = p;
@@ -833,6 +841,8 @@
     return {
       devId: devId,
       status: function () { return status; },
+      /** ログインが切れて、自動の同期を待たせているか */
+      waiting: function () { return needAuth; },
       autoOn: autoOn,
       setAuto: setAuto,
       hasClientId: function () { return !!clientId(); },
@@ -853,7 +863,8 @@
       },
       /** 起動時の取り込み */
       start: function () {
-        if (!autoOn() || !clientId()) { setStatus("idle"); return Promise.resolve(); }
+        // 開いてすぐに手で同期していたら、その結果の表示を消さない（v64）
+        if (!autoOn() || !clientId()) { if (!status.at) setStatus("idle"); return Promise.resolve(); }
         return run(false).catch(function () {});
       }
     };

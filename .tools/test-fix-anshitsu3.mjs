@@ -296,8 +296,12 @@ await section("2. 小さい画面・横向きでも、時計と「一時停止�
       await P.ev(() => ({ y: scrollY, clock: document.getElementById("clock").getBoundingClientRect().top, btn: document.getElementById("playPauseBtn").getBoundingClientRect().top })));
     await P.run(20000);
     ok(await P.dark(), `${w}x${h}: （前提）暗くなる`);
-    await P.ev(() => window.scrollTo(0, 1e6));   // 何かの拍子にページが下に送られていても
-    await P.shortTap(); await P.run(100);
+    await P.ev(() => { window.__scY = null; addEventListener("scroll", () => { window.__scY = scrollY; }); window.scrollTo(0, 1e6); });   // 何かの拍子にページが下に送られていても
+    await P.shortTap();
+    /* 触ると画面が上に戻り、その scroll の知らせが実際の時間で1コマあとに届く。届く前に偽の時計を進めると、
+       「何秒もあとに送った」ことになり、暗くなるのが延びて見える（ときどき失敗していた）。届いてから進める */
+    for (let i = 0; i < 100 && !(await P.ev(() => window.__scY === scrollY)); i++) await P.page.waitForTimeout(20);
+    await P.run(100);
     ok(!(await P.dark()) && await P.inView(["clock", "playPauseBtn", "endBtn"]), `${w}x${h}: 触ると、時計と操作が画面に入る（Ten/Ten だけが見える、にならない）`);
     if (w === 667) {
       // 触っている・送っているあいだは暗くしない（最後に触ってから約6秒）
